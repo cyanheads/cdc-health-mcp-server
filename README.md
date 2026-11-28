@@ -73,7 +73,7 @@ Ships in `skills/` for plugin installs, the npm package, the Docker image, and t
 ### `cdc_discover_datasets` <sub>tool</sub>
 
 - Filters: `query`, `category`, `tags`, and `asset_types` (`dataset`, `filter`, `chart`, `map`, `story`, `file`, `href`; `["dataset", "filter"]` keeps the entries with rows to query). `tags` union — a dataset matches when it carries any one of them, so each tag added widens the result set — while `query`, `category`, and `asset_types` intersect with them. `limit` defaults to 10; `offset + limit` is capped at 10,000 (`page_out_of_range` past it). `order` defaults to `relevance` when `query` is set and `dataset_id` otherwise; relevance order varies between calls, so only `dataset_id` pages every match exactly once
-- Results carry `assetType`, `permalink`, `columnCount` (0 marks a chart, map, or other non-tabular asset), an 8-name `columnSample`, and a description cut to 300 characters, plus `totalCount` and `appliedFilters`. A link (`href`) entry's destinations are in `accessPoints`, and the datasets a chart, map, filter, or story is built on in `parentIds`. A file entry carries `downloadUrl` (`https://<domain>/download/<id>`, which redirects to the file) and, where the catalog records one, `mimeType`
+- Results carry `assetType`, `permalink`, `columnCount` (0 marks a chart, map, or other non-tabular asset), a `columnSample` of up to eight SoQL field identifiers, and a description cut to 300 characters, plus `totalCount` and `appliedFilters`. A link (`href`) entry's destinations are in `accessPoints`, and the datasets a chart, map, filter, or story is built on in `parentIds`. A file entry carries `downloadUrl` (`https://<domain>/download/<id>`, which redirects to the file) and, where the catalog records one, `mimeType`
 - When a `category` or `tags` value matches nothing, the `notice` names the closest catalog values with their entry counts, e.g. `Vaccination` → `"Vaccinations" (89 entries)`
 
 ---
@@ -82,7 +82,7 @@ Ships in `skills/` for plugin installs, the npm package, the Docker image, and t
 
 - Takes a four-by-four `datasetId` (e.g. `bi63-dtpu`; an uppercase ID is lowercased first). `column_limit` (default 100) and `column_offset` page wide schemas, reporting `totalCount`, `truncated`, and `nextOffset`
 - The dataset `description` is capped at 4,000 characters by default (`descriptionTruncated` and `descriptionLength` are set when cut); `full_description: true` returns the whole text
-- Columns carry `fieldName`, `dataType`, and `description`. `rowCountSource` says whether `rowCount` is `live` or Socrata's `cached` figure
+- Columns carry the SoQL identifier `fieldName`, `dataType`, an optional `description`, and the publisher's display label as `name` when present and nonblank. `rowCountSource` says whether `rowCount` is `live` or Socrata's `cached` figure
 - Where the publisher recorded them, `temporalCoverage`, `updateFrequency`, `geographicCoverage`, `citation`, `license`, and `attribution` come back as the publisher's own text, and a filter carries `parentId`, the dataset it is a view of
 - A chart or map fails with `not_queryable`, naming the dataset it is built on; a file fails the same way, naming its file name and size where CDC records them and the `downloadUrl` to fetch it from
 
@@ -114,11 +114,11 @@ Ships in `skills/` for plugin installs, the npm package, the Docker image, and t
 | `multiple_2018_2024` | D157 — Multiple Cause of Death, Single Race | 2018–2024 | 6 single-race | yes |
 
 - `group_by` takes 1–4 of `year`, `month`, `age_group`, `sex`, `race`, `hispanic_origin`, `icd_chapter`, `icd_subchapter`, `cause_113`, `leading_causes` (alone only), and `injury_intent`; results are always national. A grouping that could produce more than 10,000 rows is refused before any request. `cause_icd10` and `mcd_icd10` take an ICD-10 code, a range (`X40-X49`), or a list of up to 50. `age_groups` takes `NS` (age not stated) alone or with all eleven known groups. `race` reports four bridged groups on the 1999–2020 databases and six single-race groups on the rest; the two families' series are not comparable
-- `cause_icd10` and `mcd_icd10` codes are uppercased before they are checked, so `x40-x49` reads as `X40-X49`
+- With `CDC_NORMALIZE_INPUT_CASE=true` (the default), `database` accepts the five CDC codes in the table in either case (`D176` or `d176` for `provisional`), and `cause_icd10` and `mcd_icd10` codes are uppercased before validation. The advertised enum lists the canonical database names
 - `limit` pages the table fetched from CDC; omitted, it returns the rest of the table from `offset`, up to 10,000 rows per call, or 100 rows where tables are staged (below). A larger `limit` is lowered to that ceiling, which equals the table-size bound, so one call always holds the whole table. `offset` goes up to 10,000
 - Where the deployment has a DataCanvas (`CANVAS_PROVIDER_TYPE=duckdb`), a call at `offset` 0 that leaves rows past its page stages the whole table as `wonder_<10 characters>` and names it in `stagedTable`. The staged table holds the inline columns in CDC's row order, then a `<measure>_status` column per measure carrying CDC's token (`Suppressed`, `Unreliable`, `Not Applicable`) where the value is null. It is dropped an hour after the last query that read it, or earlier, earliest-expiring first, once 200 are staged. `cdc_dataframe_query` reads it with SQL and no further WONDER request; a later `offset` stages nothing. A failure to stage fails the call as `staging_failed`
 - Rows carry `deaths`, `population`, `crude_rate`, and `age_adjusted_rate` where age can be standardized, each rate followed by its 95% confidence interval (`crude_rate_lower` and `crude_rate_upper`, `age_adjusted_rate_lower` and `age_adjusted_rate_upper`), `null` where CDC sent none. Chapter and sub-chapter rows add `cause_code`, the ICD-10 range `cause_icd10` takes; `cause_113` rows add `cause_level`; `month` rows carry deaths only. Cells CDC returns as `Suppressed`, `Unreliable`, or `Not Applicable` read `null` and are listed in `cellNotes`; `messages` carries every message CDC attached, among them the ones saying it hid rows, and `totalCount` is exact
-- The `provisional` database's latest year covers part of the year against a full-year population, and CDC withholds some recent causes; a `notice` says so whenever a query reaches either, and on a `month` grouping names the month the data ends in as partial
+- The `provisional` database's latest year covers part of the year against a full-year population, and CDC withholds some recent causes; a `notice` says so whenever a query reaches either, and on a `month` grouping names the month the data ends in as partial. For affected causes, omitted rows and empty tables can still represent deaths with temporarily withheld causes, including in a month or year that straddles the cutoff
 - CDC rejects requests less than 15 seconds apart, so calls are queued one at a time and spaced 16 seconds apart. A request WONDER has not finished answering within 20 seconds fails as a retryable `upstream_error`
 
 ---
@@ -133,7 +133,7 @@ Ships in `skills/` for plugin installs, the npm package, the Docker image, and t
 
 ### `cdc_dataframe_query` <sub>tool</sub>
 
-- Runs one read-only DuckDB `SELECT` over the staged tables: `SELECT * FROM <name> LIMIT <n> OFFSET <m>` continues a `cdc_query_wonder` page where it stopped, and any other SELECT ranks, compares, or aggregates the whole table. Other statements are refused as `invalid_sql`, and file and network functions as `denied_function`. A column named `__proto__` fails `reserved_column_name`; rename it with `AS`
+- Runs one read-only DuckDB `SELECT` over the staged tables: `SELECT * FROM <name> LIMIT <n> OFFSET <m>` continues a `cdc_query_wonder` page where it stopped, and any other SELECT ranks, compares, or aggregates the whole table. Other statements are refused as `invalid_sql`, and file and network functions as `denied_function`. SQL error locations refer to the SQL you sent. A column named `__proto__` fails `reserved_column_name`; rename it with `AS`
 - `limit` defaults to 100 and is lowered to 1,000 with a notice; `truncated`, `shown`, `cap`, and a `notice` report rows past it. Rows totalling more than 1,000,000 bytes as JSON at that `limit`, measured before any row is returned, fail `result_too_large`
 - A table that is not staged fails `missing_table`; `cdc_dataframe_describe` lists what is. Counts and other `BIGINT` results come back as strings
 
@@ -148,7 +148,7 @@ Ships in `skills/` for plugin installs, the npm package, the Docker image, and t
 
 ### `cdc://datasets/{datasetId}` <sub>resource</sub>
 
-- Dataset metadata plus the first 100 columns as `application/json`, with `columnCount` and `truncated`; the description is capped at 4,000 characters. It carries the same `parentId` and publisher fields as `cdc_get_dataset_schema`, and a chart or map fails with `not_queryable`, naming its parent dataset, a file the same way with its download URL. An uppercase `datasetId` is lowercased first
+- Dataset metadata plus the first 100 columns as `application/json`, with `columnCount` and `truncated`; the description is capped at 4,000 characters. It carries the same column labels, `parentId`, and publisher fields as `cdc_get_dataset_schema`, and a chart or map fails with `not_queryable`, naming its parent dataset, a file the same way with its download URL. An uppercase `datasetId` is lowercased first
 - For more columns or the full description, use `cdc_get_dataset_schema` with `column_offset` or `full_description: true`
 
 ---
@@ -213,7 +213,7 @@ Setting `CDC_APP_TOKEN` to a [Socrata app token](https://dev.socrata.com/docs/ap
 | `CDC_APP_TOKEN` | Socrata app token; raises rate limits. | none |
 | `CDC_BASE_URL` | SODA host for requests with no `domain` (the `cdc://datasets/{datasetId}` resource). | `https://data.cdc.gov` |
 | `CDC_CATALOG_URL` | Socrata Discovery API base URL. | `https://api.us.socrata.com/api/catalog/v1` |
-| `CDC_NORMALIZE_INPUT_CASE` | Fold the letter case of ICD-10 codes (to upper) and dataset IDs (to lower) before their pattern check. `false` rejects the other case. | `true` |
+| `CDC_NORMALIZE_INPUT_CASE` | Fold ICD-10 codes to upper case and dataset IDs to lower case before validation, and accept WONDER database code aliases in either case. `false` requires the canonical case and database names. | `true` |
 | `CANVAS_PROVIDER_TYPE` | `duckdb` stages WONDER tables for SQL and lists `cdc_dataframe_describe` and `cdc_dataframe_query`; `none` omits both. | `none` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |

@@ -5,12 +5,17 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import type { QueryResult } from '@cyanheads/mcp-ts-core/canvas';
+import {
+  DUCKDB_ERROR_REASONS,
+  type QueryResult,
+  SQL_GATE_REASONS,
+} from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { markdown } from '@cyanheads/mcp-ts-core/utils';
 import { liveCanvas } from '@/services/canvas-accessor.js';
 import { MAX_STAGED_TABLES } from '@/services/wonder/staged-table.js';
 import { escapeTableCell, markdownCodeSpan } from '@/utils/markdown.js';
+import { callerSqlDiagnostic } from './dataframe-diagnostic.js';
 
 /** Rows returned when the caller names no limit. */
 const DEFAULT_LIMIT = 100;
@@ -18,6 +23,32 @@ const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 1_000;
 /** Ceiling on one reply: the returned rows as JSON, measured in the engine. */
 const MAX_REPLY_BYTES = 1_000_000;
+
+/** Opening words understood as non-SELECT commands when the measured statement is rejected. */
+const NON_SELECT_COMMANDS = new Set([
+  'ALTER',
+  'ATTACH',
+  'CALL',
+  'CHECKPOINT',
+  'COPY',
+  'CREATE',
+  'DELETE',
+  'DETACH',
+  'DROP',
+  'EXPORT',
+  'IMPORT',
+  'INSERT',
+  'INSTALL',
+  'LOAD',
+  'MERGE',
+  'PRAGMA',
+  'RESET',
+  'SET',
+  'TRUNCATE',
+  'UPDATE',
+  'USE',
+  'VACUUM',
+]);
 
 const count = (n: number) => n.toLocaleString('en-US');
 
@@ -46,8 +77,8 @@ function replyQuery(sql: string, limit: number): string {
 
 /**
  * The first word of the caller's SQL past leading whitespace, comments, and opening parentheses;
- * undefined when anything else comes first, a comment left open included. One forward pass: a
- * comment is skipped to its end with a single search, so the scan is linear in the SQL's length.
+ * undefined when anything else comes first, a comment left open included. Nested block comments
+ * are skipped in one forward pass, matching DuckDB's comment boundaries.
  */
 export function leadingWord(sql: string): string | undefined {
   let at = 0;
@@ -60,9 +91,20 @@ export function leadingWord(sql: string): string | undefined {
       if (end === -1) return;
       at = end + 1;
     } else if (sql.startsWith('/*', at)) {
-      const end = sql.indexOf('*/', at + 2);
-      if (end === -1) return;
-      at = end + 2;
+      at += 2;
+      let depth = 1;
+      while (depth > 0 && at < sql.length) {
+        if (sql.startsWith('/*', at)) {
+          depth += 1;
+          at += 2;
+        } else if (sql.startsWith('*/', at)) {
+          depth -= 1;
+          at += 2;
+        } else {
+          at += 1;
+        }
+      }
+      if (depth > 0) return;
     } else {
       break;
     }
@@ -94,7 +136,7 @@ function fitsTableCell(value: unknown): boolean {
 
 export const dataframeQuery = tool('cdc_dataframe_query', {
   title: 'Query Staged WONDER Tables',
-  description: `Run one read-only SQL SELECT, in DuckDB's dialect, over the tables cdc_query_wonder staged on this server — rank, compare, aggregate, or join a whole WONDER table without another WONDER request. Reference a table by the name cdc_query_wonder returned in stagedTable or cdc_dataframe_describe lists. A staged table keeps CDC's row order, so SELECT * FROM <name> LIMIT <n> OFFSET <m> continues a cdc_query_wonder page where it stopped. Its columns are the inline rows' columns, then a <measure>_status column for each measure holding the token CDC returned in place of the value ("Suppressed", "Unreliable", "Not Applicable"), null where the value is a number; a null value sorts last in ORDER BY in either direction. Dimension columns are text, so a year compares as '2024'. count(*) and other BIGINT results come back as strings; cast to DOUBLE for a number. limit caps the rows returned — ${DEFAULT_LIMIT} when omitted, at most ${count(MAX_LIMIT)}, with a larger limit lowered and a notice saying so — and truncated says more rows remain. One reply holds at most ${count(MAX_REPLY_BYTES)} bytes of rows as JSON, measured before any row is returned; a SELECT past it fails result_too_large, so select fewer or narrower columns, aggregate, or lower limit. Only a single SELECT runs: other statements, file and network reads, and functions that read settings are refused. A table is dropped an hour after the last query that read it, or earlier, earliest-expiring first, once ${MAX_STAGED_TABLES} are staged.`,
+  description: `Rank, compare, aggregate, or join staged WONDER tables with one read-only DuckDB SELECT. Use the stagedTable from cdc_query_wonder or a name from cdc_dataframe_describe. Tables keep CDC row order: SELECT * FROM <name> LIMIT <n> OFFSET <m> continues an inline page without another WONDER request. Each <measure>_status holds CDC's token (Suppressed, Unreliable, Not Applicable) or null for a numeric value. Null sorts last in either direction. Dimensions are text, so compare years to '2024'. BIGINT results such as count(*) are strings. Cast to DOUBLE for a number. DuckDB measures rows against a ${count(MAX_REPLY_BYTES)}-byte JSON ceiling. On result_too_large, project fewer columns, aggregate, or lower limit. File, network, and settings reads are refused. Tables expire an hour after their last read, or earlier, earliest-expiring first, at ${MAX_STAGED_TABLES} tables.`,
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -124,6 +166,37 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
       code: JsonRpcErrorCode.ValidationError,
       when: `The rows the SELECT returns at its limit total more than ${count(MAX_REPLY_BYTES)} bytes as JSON.`,
       recovery: `Select fewer or narrower columns, aggregate, or lower limit so the rows returned stay under ${count(MAX_REPLY_BYTES)} bytes, then retry.`,
+    },
+    {
+      reason: SQL_GATE_REASONS.deniedFunction,
+      code: JsonRpcErrorCode.ValidationError,
+      thrownBy: 'service',
+      when: 'The SELECT calls a function that accesses data outside the staged tables or reads engine settings.',
+      recovery: 'Remove the function the message names and query the staged tables.',
+    },
+    {
+      reason: SQL_GATE_REASONS.planOperatorNotAllowed,
+      code: JsonRpcErrorCode.ValidationError,
+      thrownBy: 'service',
+      when: 'The SELECT plan uses an operation outside the canvas read-only query surface.',
+      recovery:
+        'Rewrite the query using joins, aggregates, window functions, or CTEs over staged tables.',
+    },
+    {
+      reason: DUCKDB_ERROR_REASONS.sqlReadOnly,
+      code: JsonRpcErrorCode.ValidationError,
+      thrownBy: 'service',
+      when: 'The statement names a file or attempts an operation the read-only canvas refuses.',
+      recovery:
+        'Send a SELECT that references only staged tables. Use cdc_dataframe_describe to list them.',
+    },
+    {
+      reason: DUCKDB_ERROR_REASONS.sqlExecutionError,
+      code: JsonRpcErrorCode.ValidationError,
+      thrownBy: 'service',
+      when: 'The SELECT parsed and bound, but a value or function argument caused it to fail during execution.',
+      recovery:
+        'Correct the expression or filter the rows the diagnostic names. Use TRY_CAST when a cast may fail.',
     },
   ],
 
@@ -189,28 +262,23 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
 
     const limit = Math.min(input.limit, MAX_LIMIT);
     const sql = statementBody(input.sql);
+    const statement = replyQuery(sql, limit);
 
     let result: QueryResult;
     try {
-      result = await instance.query(replyQuery(sql, limit), {
+      result = await instance.query(statement, {
         rowLimit: limit,
         signal: ctx.signal,
       });
     } catch (err) {
-      /**
-       * `missing_table` arrives from the canvas with a hint of its own, which would outrank the
-       * declared recovery; re-raised through `ctx.fail`, the declared one names this server's
-       * tools. Every other canvas rejection keeps its own reason and hint.
-       */
-      if (err instanceof McpError && err.data?.reason === 'missing_table') {
-        const tableName = typeof err.data.tableName === 'string' ? err.data.tableName : undefined;
-        /**
-         * Inside the wrapper's `FROM ( … )`, a statement that opens with a word such as TRUNCATE
-         * or CHECKPOINT reads as a table of that name, so the engine reports it missing. It is a
-         * statement other than a SELECT, never a table to stage again.
-         */
+      if (!(err instanceof McpError)) throw err;
+      const reason = err.data?.reason;
+      const tableName = typeof err.data?.tableName === 'string' ? err.data.tableName : undefined;
+      if (reason === 'missing_table' || reason === SQL_GATE_REASONS.invalidSql) {
+        /** In the wrapper, a command can look like a missing table or a malformed SELECT. */
         const opening = leadingWord(sql);
-        if (tableName && opening?.toLowerCase() === tableName.toLowerCase()) {
+        const command = opening?.toUpperCase();
+        if (command && (command === tableName?.toUpperCase() || NON_SELECT_COMMANDS.has(command))) {
           throw ctx.fail(
             'invalid_sql',
             `The SQL opens with ${opening}, a statement other than a SELECT; only one read-only SELECT runs over the staged tables.`,
@@ -218,12 +286,21 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
             { cause: err },
           );
         }
+      }
+      if (reason === 'missing_table') {
+        /** The canvas hint would outrank the declared recovery naming this server's tools. */
         throw ctx.fail(
           'missing_table',
           `${tableName ? `Table ${tableName}` : 'A table the SELECT names'} is not staged on this server.`,
           tableName ? { tableName } : undefined,
           { cause: err },
         );
+      }
+      if (
+        reason === SQL_GATE_REASONS.invalidSql ||
+        reason === DUCKDB_ERROR_REASONS.sqlExecutionError
+      ) {
+        throw callerSqlDiagnostic(err, sql, statement);
       }
       throw err;
     }

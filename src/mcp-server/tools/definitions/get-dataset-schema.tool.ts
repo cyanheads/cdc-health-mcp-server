@@ -37,7 +37,7 @@ import {
 const DEFAULT_COLUMN_LIMIT = 100;
 
 export const getDatasetSchema = tool('cdc_get_dataset_schema', {
-  description: `Fetch the column schema for a CDC dataset — names, data types, descriptions, row count, last-updated timestamp, and, for a filter, the dataset it is a view of — with the period and area it covers, how often it is updated, its suggested citation, license, and attribution wherever the publisher recorded them. A chart, map, or file has no schema of its own: the failure names the dataset a chart or map is built on, and a file's name, size in bytes, and download URL. Returns the first 100 columns by default; wide datasets continue via column_offset. The dataset description is capped at ${DATASET_DESCRIPTION_CAP_TEXT} characters by default; pass full_description: true for the whole text. Get dataset IDs from cdc_discover_datasets.`,
+  description: `Get a CDC dataset's SoQL fields, display labels, types, descriptions, row count and last update. Filters identify their parent dataset. Publisher metadata includes coverage, update frequency, citation, license and attribution when available. A chart or map's error names its parent dataset. A file's error supplies its download URL and any recorded name and size. The first 100 columns are returned by default. Continue with column_offset. For a dataset description beyond ${DATASET_DESCRIPTION_CAP_TEXT} characters, pass full_description: true. Get dataset IDs from cdc_discover_datasets.`,
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -202,6 +202,7 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
         z
           .object({
             fieldName: z.string().describe('Column field name (use in SoQL queries).'),
+            name: z.string().optional().describe('Display label supplied by the publisher.'),
             dataType: z.string().describe('Column data type (text, number, calendar_date, etc.).'),
             description: z.string().optional().describe('Column description when provided.'),
           })
@@ -358,12 +359,22 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
     for (const [label, value] of publisherFields) {
       if (value) lines.push(`**${label}:** ${escapeMarkdownText(value)}`);
     }
-    lines.push('', '| Column | Type | Description |', '|:-------|:-----|:------------|');
+    const hasNames = result.columns.some((column) => column.name !== undefined);
+    const nameHeader = hasNames ? ' Display name |' : '';
+    lines.push(
+      '',
+      `| Column |${nameHeader} Type | Description |`,
+      `|:-------|${hasNames ? ':-------------|' : ''}:-----|:------------|`,
+    );
 
     for (const col of result.columns) {
       const description = escapeTableCell(col.description ?? '') || '—';
+      const name = col.name ?? '';
+      const label = /[\r\n]/.test(name)
+        ? markdownTableCodeSpan(JSON.stringify(name))
+        : escapeTableCell(name);
       lines.push(
-        `| ${markdownTableCodeSpan(col.fieldName)} | ${escapeTableCell(col.dataType)} | ${description} |`,
+        `| ${markdownTableCodeSpan(col.fieldName)} |${hasNames ? ` ${label} |` : ''} ${escapeTableCell(col.dataType)} | ${description} |`,
       );
     }
 

@@ -368,6 +368,9 @@
                 "fieldName": {
                   "type": "string"
                 },
+                "name": {
+                  "type": "string"
+                },
                 "dataType": {
                   "type": "string"
                 },
@@ -1407,7 +1410,11 @@
                       "missing_table",
                       "invalid_sql",
                       "reserved_column_name",
-                      "result_too_large"
+                      "result_too_large",
+                      "denied_function",
+                      "plan_operator_not_allowed",
+                      "sql_read_only",
+                      "sql_execution_error"
                     ]
                   },
                   "recovery": {
@@ -1638,6 +1645,22 @@
         },
         {
           "reason": "result_too_large",
+          "code": -32007
+        },
+        {
+          "reason": "denied_function",
+          "code": -32007
+        },
+        {
+          "reason": "plan_operator_not_allowed",
+          "code": -32007
+        },
+        {
+          "reason": "sql_read_only",
+          "code": -32007
+        },
+        {
+          "reason": "sql_execution_error",
           "code": -32007
         }
       ]

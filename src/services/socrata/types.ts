@@ -104,6 +104,8 @@ export interface DatasetColumn {
   dataType: string;
   description?: string;
   fieldName: string;
+  /** Publisher's display label for the field, when recorded. */
+  name?: string;
 }
 
 /**

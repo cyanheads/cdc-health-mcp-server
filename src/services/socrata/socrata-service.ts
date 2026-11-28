@@ -129,6 +129,7 @@ const MetadataDocumentBody = z.object({
     z.object({
       fieldName: z.string(),
       dataTypeName: z.string(),
+      name: z.unknown().optional(),
       description: z.string().nullish(),
       // Read through `Number()` and kept only when finite: the cached figure is an annotation.
       cachedContents: z.object({ count: z.unknown().optional() }).nullish(),
@@ -580,11 +581,15 @@ export class SocrataService {
     const url = `${this.baseUrlFor(domain)}/api/views/${datasetId}.json`;
     const data = await this.fetchJson(url, MetadataDocumentBody, signal);
 
-    const columns: DatasetColumn[] = data.columns.map((col) => ({
-      fieldName: col.fieldName,
-      dataType: col.dataTypeName,
-      ...(col.description ? { description: col.description } : {}),
-    }));
+    const columns: DatasetColumn[] = data.columns.map((col) => {
+      const name = publisherText(col.name);
+      return {
+        fieldName: col.fieldName,
+        ...(name ? { name } : {}),
+        dataType: col.dataTypeName,
+        ...(col.description ? { description: col.description } : {}),
+      };
+    });
 
     const rawCount = data.columns[0]?.cachedContents?.count;
     const rowCount = rawCount != null ? Number(rawCount) : Number.NaN;

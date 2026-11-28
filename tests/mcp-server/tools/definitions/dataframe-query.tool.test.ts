@@ -397,6 +397,18 @@ describe('cdc_dataframe_query', () => {
   });
 
   describe('the SQL gate', () => {
+    it('pages a SELECT through two CTE layers and renders the selected row', async () => {
+      const name = await stageWonderTable(numberedWonderTable(177), ['year']);
+      const result = await query(
+        `-- page\nWITH first AS (SELECT deaths FROM ${name}), second AS (SELECT deaths FROM first ORDER BY deaths LIMIT 3 OFFSET 1) SELECT deaths FROM second ORDER BY deaths;`,
+        1,
+      );
+
+      expect(structured(result)).toMatchObject({ rows: [{ deaths: 1 }], truncated: true, cap: 1 });
+      expect(contentText(result)).toContain('| 1 |');
+      expect(contentText(result)).toContain('Showing the first 1 rows; more remain.');
+    });
+
     it.each([
       ['a DROP', (name: string) => `DROP TABLE ${name}`, 'invalid_sql'],
       ['two statements', () => 'SELECT 1; SELECT 2', 'invalid_sql'],
@@ -419,7 +431,10 @@ describe('cdc_dataframe_query', () => {
       ['TRUNCATE', (name: string) => `TRUNCATE ${name}`, 'TRUNCATE'],
       ['CHECKPOINT', () => 'CHECKPOINT', 'CHECKPOINT'],
       ['VACUUM behind a comment', () => '-- tidy up\nvacuum', 'vacuum'],
+      ['VACUUM behind nested comments', () => '/* outer /* inner */ note */ VACUUM', 'VACUUM'],
       ['USE', () => '(USE memory)', 'USE'],
+      ['DELETE', (name: string) => `DELETE FROM ${name}`, 'DELETE'],
+      ['UPDATE', (name: string) => `UPDATE ${name} SET deaths = 1`, 'UPDATE'],
     ])(
       'refuses a %s statement as invalid_sql rather than as a table to stage',
       async (_label, sql, keyword) => {
@@ -435,11 +450,73 @@ describe('cdc_dataframe_query', () => {
           `The SQL opens with ${keyword}, a statement other than a SELECT; only one read-only SELECT runs over the staged tables.`,
         );
         expect(error.data.recovery).toEqual({ hint: NOT_A_SELECT_HINT });
-        expect(contentText(result)).not.toContain('is not staged');
+        expect(contentText(result)).toContain('a statement other than a SELECT');
         const count = structured(await query(`SELECT count(*)::DOUBLE AS n FROM ${name}`));
         expect(count.rows).toEqual([{ n: TABLE_ROWS }]);
       },
     );
+
+    it('uses caller line numbers in a multiline binder diagnostic and its detail', async () => {
+      const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
+      const result = await query(`SELECT 1 AS a,\n2 AS b,\nnope AS c FROM ${name}`);
+      const error = failure(result);
+
+      expect(error.data.reason).toBe('invalid_sql');
+      expect(error.data.binderMessage).toContain('LINE 3: nope AS c');
+      expect(error.message).toContain('LINE 3: nope AS c');
+      expect(readBack(renderMarkdown(contentText(result)))).toContain('LINE 3: nope AS c');
+    });
+
+    it.each([
+      ['an unfinished block comment', 'SELECT 1 /* open', 'unterminated /* comment', 'LINE 1'],
+      ['an unfinished literal', "SELECT 'unfinished", 'unterminated string literal', 'LINE 1'],
+      ['a missing operand', 'SELECT 1 +', 'syntax error', undefined],
+    ])('reports %s without any generated SQL', async (_label, sql, diagnostic, location) => {
+      await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
+      const result = await query(sql);
+      const error = failure(result);
+
+      expect(error.data.reason).toBe('invalid_sql');
+      const rendered = readBack(renderMarkdown(contentText(result)));
+      for (const detail of [error.message, error.data.binderMessage, rendered]) {
+        expect(detail).toContain(diagnostic);
+        if (location) expect(detail).toContain(location);
+        expect(detail).not.toMatch(/m\.reply_bytes|LIMIT 101|LINE [2-9]:/);
+      }
+    });
+
+    it('preserves quoted text while rebasing a cast diagnostic and keeping its recovery', async () => {
+      const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
+      const literal = 'LINE 17: m.reply_bytes';
+      const result = await query(`SELECT CAST('${literal}' AS INTEGER) FROM ${name}`);
+      const error = failure(result);
+      const rendered = readBack(renderMarkdown(contentText(result)));
+
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data.reason).toBe('sql_execution_error');
+      expect(error.data.recovery).toEqual({ hint: expect.stringContaining('TRY_CAST') });
+      for (const detail of [error.message, rendered]) {
+        expect(detail).toContain(literal);
+        expect(detail).toContain('LINE 1: SELECT CAST');
+      }
+      expect(rendered).toContain('TRY_CAST');
+    });
+
+    it.each([
+      'denied_function',
+      'plan_operator_not_allowed',
+      'sql_read_only',
+      'sql_execution_error',
+    ])('declares %s as a canvas validation error with recovery', (reason) => {
+      expect(dataframeQuery.errors).toContainEqual(
+        expect.objectContaining({
+          reason,
+          code: JsonRpcErrorCode.ValidationError,
+          thrownBy: 'service',
+          recovery: expect.any(String),
+        }),
+      );
+    });
 
     it.each([
       ['a number', '1'],
@@ -682,6 +759,8 @@ describe('leadingWord', () => {
     ['a word behind a block comment and parentheses', '/* note */ ( (\tcheckpoint', 'checkpoint'],
     ['a word behind comments of both kinds', '/* a */ -- b\r\n/**/\n_x9 y', '_x9'],
     ['a word right after an empty block comment', '/**/USE', 'USE'],
+    ['a word after three nested comments', '/* a /* b /* c */ d */ e */ USE', 'USE'],
+    ['a word after a comment containing quotes and dashes', "/* '--' */ VACUUM", 'VACUUM'],
   ])('reads the opening word of %s', (_label, sql, word) => {
     expect(leadingWord(sql)).toBe(word);
   });
@@ -694,6 +773,7 @@ describe('leadingWord', () => {
     ['a number first', '1 + 1'],
     ['a line comment left open', '-- vacuum'],
     ['a block comment left open', '/* vacuum'],
+    ['an outer block comment left open after a nested comment', '/* outer /* inner */ VACUUM'],
     ['a block comment whose */ shares the opener’s *', '/*/ vacuum'],
   ])('reads no opening word from %s', (_label, sql) => {
     expect(leadingWord(sql)).toBeUndefined();
@@ -713,6 +793,7 @@ describe('leadingWord', () => {
       [(n) => fill('--', n)],
       [(n) => `/*${fill('*//*', n)}`],
       [(n) => fill('/**/(', n)],
+      [(n) => `${'/*'.repeat(n / 4)}${'*/'.repeat(n / 4)}VACUUM`],
       [(n) => `${fill('/**/', n)}/*`],
     ])(
       'stays linear on input %#',
