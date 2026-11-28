@@ -397,6 +397,9 @@ describe('cdc_query_wonder over the real service', () => {
         expect(sc.notice).toContain(pagination);
         expect(sc.notice).toContain('may include deaths CDC counted under "999--999"');
         expect(sc.notice).toContain('May 2, 2026');
+        expect(sc.notice).toContain(
+          'Any other withheld stratum recorded zero deaths; population summed from rows leaves the withheld strata out.',
+        );
         expect(sc.notice).not.toContain('summed from rows are complete');
         expect(contentText(result)).toContain(sc.notice);
       },

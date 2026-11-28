@@ -26,7 +26,7 @@ const PROSE_CEILING_BYTES: Record<string, number> = {
   cdc_get_dataset_schema: 5831,
   cdc_list_catalog_vocabulary: 5113,
   cdc_query_dataset: 4384,
-  cdc_query_wonder: 15899,
+  cdc_query_wonder: 16045,
   cdc_dataframe_describe: 1841,
   cdc_dataframe_query: 3071,
 };

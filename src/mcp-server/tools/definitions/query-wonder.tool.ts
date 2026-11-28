@@ -491,7 +491,7 @@ export const queryWonder = tool('cdc_query_wonder', {
     messages: z
       .array(z.string())
       .describe(
-        'Every message CDC attached to this table, verbatim apart from links, which are kept as Markdown links; empty when it attached none. Some say rows were withheld before the table was sent — "Rows with zero Deaths are hidden." and "Rows with suppressed Deaths are hidden." — and others withhold nothing, such as the note that a leading_causes table is ordered by deaths. A withheld row is absent from rows entirely. A zero-only message means CDC tabulated no deaths for the omitted stratum. For queries affected by the provisional cause lag, missing strata in that window may include deaths CDC counted under "999--999". A suppression message means counts, rankings, and completeness claims drawn from rows are partial. The notice says which reading applies.',
+        'Every message CDC attached to this table, verbatim apart from links, which are kept as Markdown links; empty when it attached none. Some say rows were withheld before the table was sent — "Rows with zero Deaths are hidden." and "Rows with suppressed Deaths are hidden." — and others withhold nothing, such as the note that a leading_causes table is ordered by deaths. A withheld row is absent from rows entirely, with nothing in the table marking the gap. A zero-only message means CDC tabulated no deaths for the omitted stratum, so deaths summed from rows stay complete, except that on a query the provisional cause lag affects, missing strata in that window may include deaths CDC counted under "999--999". A suppression message means a stratum missing from rows may have been dropped rather than unobserved, so counts, rankings, and completeness claims drawn from rows are partial. The notice says which reading applies.',
       ),
     suppressedCount: z
       .number()
@@ -823,11 +823,13 @@ export const queryWonder = tool('cdc_query_wonder', {
       );
     }
     if (hiddenRows.length > 0 && !(total === 0 && zeroDeathsOnly)) {
+      const zeroOnlyReading = zeroDuringLag
+        ? `${zeroDuringLag} Any other withheld stratum recorded zero deaths; population summed from rows leaves the withheld strata out.`
+        : 'Each withheld stratum recorded zero deaths, so a stratum you expected and do not see had none and deaths summed from rows are complete; population summed from rows leaves those strata out.';
       notices.push(
         `CDC withheld whole rows from this table — ${hiddenRows.map(({ message }) => message).join(' ')} (that is CDC's own wording, aimed at its web form; this tool has no input that unhides them). ${
           zeroDeathsOnly
-            ? (zeroDuringLag ??
-              'Each withheld stratum recorded zero deaths, so a stratum you expected and do not see had none and deaths summed from rows are complete; population summed from rows leaves those strata out.')
+            ? zeroOnlyReading
             : 'The withheld rows are absent from rows with nothing marking the gap, so a stratum you expected and do not see may have been dropped rather than unobserved; treat counts, rankings, and completeness claims drawn from rows as partial.'
         }`,
       );
