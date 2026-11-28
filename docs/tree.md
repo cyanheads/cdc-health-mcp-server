@@ -1,6 +1,6 @@
 # cdc-health-mcp-server - Directory Structure
 
-Generated on: 2026-11-16 17:03:40
+Generated on: 2026-11-28 00:41:05
 
 ```text
 cdc-health-mcp-server/
@@ -168,6 +168,7 @@ cdc-health-mcp-server/
 │   │   └── tools/
 │   │       ├── definitions/
 │   │       │   ├── dataframe-describe.tool.ts
+│   │       │   ├── dataframe-diagnostic.ts
 │   │       │   ├── dataframe-query.tool.ts
 │   │       │   ├── discover-datasets.tool.ts
 │   │       │   ├── get-dataset-schema.tool.ts
@@ -273,6 +274,7 @@ cdc-health-mcp-server/
 │   │   └── tools-security.test.ts
 │   ├── services/
 │   │   ├── socrata/
+│   │   │   ├── column-names.test.ts
 │   │   │   ├── socrata-contract-parity.test.ts
 │   │   │   ├── socrata-domain-semantics.test.ts
 │   │   │   ├── socrata-error-body-wire.test.ts

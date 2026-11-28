@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.12.1](changelog/0.12.x/0.12.1.md) — 2026-11-27
+
+cdc_get_dataset_schema returns each column's publisher display name, cdc_query_wonder accepts WONDER database codes such as D158, and cdc_dataframe_query reports SQL errors against the caller's SQL. Provisional notices no longer call zero-death strata complete inside the cause-withholding window.
+
 ## [0.12.0](changelog/0.12.x/0.12.0.md) — 2026-11-16
 
 cdc_query_wonder stages the whole table on a DataCanvas for SQL through the new cdc_dataframe_describe and cdc_dataframe_query. ICD-10 codes and dataset IDs are case-folded before validation, file entries carry download URLs, and tools/list is smaller.
