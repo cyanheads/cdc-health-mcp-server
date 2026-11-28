@@ -1412,6 +1412,7 @@
                       "reserved_column_name",
                       "result_too_large",
                       "denied_function",
+                      "non_select_statement",
                       "plan_operator_not_allowed",
                       "sql_read_only",
                       "sql_execution_error"
@@ -1649,6 +1650,10 @@
         },
         {
           "reason": "denied_function",
+          "code": -32007
+        },
+        {
+          "reason": "non_select_statement",
           "code": -32007
         },
         {

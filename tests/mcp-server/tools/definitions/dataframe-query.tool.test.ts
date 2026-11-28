@@ -413,6 +413,11 @@ describe('cdc_dataframe_query', () => {
       ['a DROP', (name: string) => `DROP TABLE ${name}`, 'invalid_sql'],
       ['two statements', () => 'SELECT 1; SELECT 2', 'invalid_sql'],
       ['a file read', () => "SELECT * FROM read_csv('/etc/hosts')", 'denied_function'],
+      [
+        'a PIVOT with no IN list',
+        (name: string) => `PIVOT ${name} ON deaths_status USING count(*)`,
+        'non_select_statement',
+      ],
     ])('refuses %s as %s and leaves the staged table in place', async (_label, sql, reason) => {
       const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
 
@@ -435,6 +440,10 @@ describe('cdc_dataframe_query', () => {
       ['USE', () => '(USE memory)', 'USE'],
       ['DELETE', (name: string) => `DELETE FROM ${name}`, 'DELETE'],
       ['UPDATE', (name: string) => `UPDATE ${name} SET deaths = 1`, 'UPDATE'],
+      ['BEGIN', () => 'BEGIN TRANSACTION', 'BEGIN'],
+      ['COMMIT', () => 'COMMIT', 'COMMIT'],
+      ['EXPLAIN', () => 'EXPLAIN SELECT 1', 'EXPLAIN'],
+      ['PREPARE', () => 'PREPARE p AS SELECT 1', 'PREPARE'],
     ])(
       'refuses a %s statement as invalid_sql rather than as a table to stage',
       async (_label, sql, keyword) => {
@@ -504,6 +513,7 @@ describe('cdc_dataframe_query', () => {
 
     it.each([
       'denied_function',
+      'non_select_statement',
       'plan_operator_not_allowed',
       'sql_read_only',
       'sql_execution_error',

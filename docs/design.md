@@ -328,6 +328,7 @@ Staged tables. Where the deployment has a DataCanvas (`CANVAS_PROVIDER_TYPE=duck
 | `result_too_large` | The rows the SELECT returns at its `limit` total more than 1,000,000 bytes as JSON | Select fewer or narrower columns, aggregate, or lower `limit` |
 | `invalid_sql` | Another statement, multiple statements, or a SELECT that fails to parse or bind | Send one read-only SELECT over staged tables. Error locations refer to the caller's SQL, and diagnostics omit the measuring query. |
 | `denied_function` | A function accesses data outside staged tables or reads engine settings | Remove the function named by the diagnostic and query staged tables |
+| `non_select_statement` | DuckDB cannot run the statement as one read-only SELECT, such as a PIVOT that lists no IN values | List the pivoted values as `ON column IN (value, ...)`, or rewrite as one plain SELECT |
 | `plan_operator_not_allowed` | A query plan uses an operation outside the canvas's read-only query surface | Rewrite the query as a read-only SELECT over staged tables |
 | `sql_read_only` | The engine refuses an operation under the canvas's read-only restrictions | Read staged tables with a SELECT |
 | `sql_execution_error` | A SELECT fails during execution | Use the diagnostic's location and recovery hint to correct the expression or filter the failing rows |
