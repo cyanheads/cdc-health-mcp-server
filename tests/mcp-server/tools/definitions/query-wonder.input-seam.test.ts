@@ -136,6 +136,90 @@ describe('cdc_query_wonder input handling over the real service', () => {
     vi.restoreAllMocks();
   });
 
+  describe('database arguments', () => {
+    it.each([
+      [undefined, 'D76'],
+      ['underlying_1999_2020', 'D76'],
+      ['provisional', 'D176'],
+      ['underlying_2018_2024', 'D158'],
+      ['multiple_1999_2020', 'D77'],
+      ['multiple_2018_2024', 'D157'],
+    ])('selects the canonical database %s', async (database, id) => {
+      respondWith(FOUR_MEASURE_TABLE);
+      const result = await runToolContract(queryWonder, {
+        database,
+        year_range: { from: 2019, to: 2019 },
+      });
+      expect(result.isError).toBeFalsy();
+      expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+        `https://wonder.cdc.gov/controller/datarequest/${id}`,
+      );
+      expect(result.structuredContent).toMatchObject({ database: id });
+      expect(textOf(result)).toContain(id);
+    });
+
+    it.each([
+      ['D76', 'd76', 'underlying_1999_2020'],
+      ['D176', 'd176', 'provisional'],
+      ['D158', 'd158', 'underlying_2018_2024'],
+      ['D77', 'd77', 'multiple_1999_2020'],
+      ['D157', 'd157', 'multiple_2018_2024'],
+    ])('accepts WONDER database code %s in both cases', async (id, lowercase, canonical) => {
+      respondWith(FOUR_MEASURE_TABLE);
+      for (const database of [canonical, id, lowercase]) {
+        initWonderService();
+        const result = await runToolContract(queryWonder, {
+          database,
+          year_range: { from: 2019, to: 2019 },
+        });
+        expect(result.isError).toBeFalsy();
+        expect(fetchSpy.mock.calls.at(-1)?.[0]).toBe(
+          `https://wonder.cdc.gov/controller/datarequest/${id}`,
+        );
+        expect(result.structuredContent).toMatchObject({ database: id });
+        expect(textOf(result)).toContain(id);
+      }
+      const [canonicalRequest, ...aliasRequests] = sentRequests();
+      expect(aliasRequests).toEqual([canonicalRequest, canonicalRequest]);
+    });
+
+    it('runs relational validation on the database selected by a code', async () => {
+      const result = await runToolContract(queryWonder, {
+        database: 'd158',
+        year_range: { from: 2017, to: 2017 },
+      });
+      expectInvalidQueryBeforeRequest(result);
+    });
+
+    it.each(['D999', 'D７６', 'D76\n', 'PROVISIONAL', 76, ['D76']])(
+      'rejects invalid database %j',
+      async (database) => {
+        const result = await runToolContract(queryWonder, { database });
+        expect(result.isError).toBe(true);
+        expect(errorOf(result)).toMatchObject({
+          code: -32602,
+          data: { reason: 'invalid_arguments' },
+        });
+        expect(textOf(result)).toContain('invalid_arguments');
+        expect(fetchSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['multiple_1999_2020', 'underlying_1999_2020', 'D76'],
+      ['multiple_2018_2024', 'underlying_2018_2024', 'D158'],
+    ])('names the canonical twin for %s', async (database, twin, id) => {
+      respondWith(FOUR_MEASURE_TABLE);
+      const result = await runToolContract(queryWonder, {
+        database,
+        year_range: { from: 2019, to: 2019 },
+      });
+      const guidance = `switch to database "${twin}" (${id})`;
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(guidance) });
+      expect(textOf(result)).toContain(guidance);
+    });
+  });
+
   describe('relational checks settle before any request', () => {
     it('fails a reversed year_range as invalid_query, naming the range, without a request', async () => {
       respondWith(FOUR_MEASURE_TABLE);

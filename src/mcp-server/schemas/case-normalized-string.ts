@@ -1,6 +1,6 @@
 /**
  * @fileoverview A string input whose letter case is folded before its pattern check, for
- * identifiers whose case carries no meaning: ICD-10 codes and four-by-four dataset IDs.
+ * identifiers whose case carries no meaning and for case-insensitive aliases.
  * @module mcp-server/schemas/case-normalized-string
  */
 
@@ -10,7 +10,7 @@ import { getServerConfig } from '@/config/server-config.js';
 
 const caseNormalized = createCounter(
   'cdc.input.case_normalized',
-  'Input values accepted after their letter case was folded to the form the pattern takes',
+  'Input values rewritten by case normalization or a case-insensitive alias',
   '{values}',
 );
 
@@ -20,6 +20,26 @@ const caseNormalized = createCounter(
  * turn values rejected today into valid ones; left as sent, they still fail the pattern.
  */
 const PRINTABLE_ASCII = /^[ -~]*$/;
+
+/** Resolve a case-insensitive value before validation and record each accepted rewrite. */
+export function normalizeInputCase(
+  value: string,
+  { definition, field }: { definition: string; field: string },
+  resolve: (value: string) => string | undefined,
+): string {
+  if (!getServerConfig().normalizeInputCase || !PRINTABLE_ASCII.test(value)) return value;
+  const normalized = resolve(value);
+  if (normalized === undefined || normalized === value) return value;
+  logger.info(
+    'Normalized an input value',
+    requestContextService.createRequestContext({
+      operation: 'caseNormalizedString',
+      additionalContext: { definition, field, sent: value, normalized },
+    }),
+  );
+  caseNormalized.add(1, { 'cdc.input.definition': definition, 'cdc.input.field': field });
+  return normalized;
+}
 
 /** What one case-normalized input is, and how it reports a rewrite. */
 export interface CaseNormalizedStringOptions {
@@ -54,20 +74,11 @@ export function caseNormalizedString({
 }: CaseNormalizedStringOptions) {
   return z
     .string()
-    .overwrite((value) => {
-      if (!getServerConfig().normalizeInputCase || !PRINTABLE_ASCII.test(value)) return value;
-      const folded = letterCase === 'upper' ? value.toUpperCase() : value.toLowerCase();
-      if (folded !== value && pattern.test(folded)) {
-        logger.info(
-          'Folded the letter case of an input value',
-          requestContextService.createRequestContext({
-            operation: 'caseNormalizedString',
-            additionalContext: { definition, field, sent: value, normalized: folded },
-          }),
-        );
-        caseNormalized.add(1, { 'cdc.input.definition': definition, 'cdc.input.field': field });
-      }
-      return folded;
-    })
+    .overwrite((value) =>
+      normalizeInputCase(value, { definition, field }, (sent) => {
+        const folded = letterCase === 'upper' ? sent.toUpperCase() : sent.toLowerCase();
+        return pattern.test(folded) ? folded : undefined;
+      }),
+    )
     .regex(pattern, { error });
 }

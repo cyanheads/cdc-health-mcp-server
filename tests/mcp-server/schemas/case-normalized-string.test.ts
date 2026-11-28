@@ -212,6 +212,13 @@ describe('caseNormalizedString', () => {
       'X40-X49',
       (value) => queryWonder.input.parse({ group_by: ['year'], mcd_icd10: value }).mcd_icd10,
     ],
+    [
+      'cdc_query_wonder',
+      'database',
+      'd158',
+      'underlying_2018_2024',
+      (value) => queryWonder.input.parse({ database: value }).database,
+    ],
   ])(
     'counts a %s %s rewrite under that definition and field',
     (definition, field, sent, normalized, parse) => {
@@ -225,6 +232,22 @@ describe('caseNormalizedString', () => {
       ]);
     },
   );
+
+  it('logs one line for a database code rewrite and none for canonical or unknown values', () => {
+    expect(queryWonder.input.parse({ database: 'D158' }).database).toBe('underlying_2018_2024');
+    expect(queryWonder.input.parse({ database: 'underlying_2018_2024' }).database).toBe(
+      'underlying_2018_2024',
+    );
+    expect(queryWonder.input.safeParse({ database: 'D999' }).success).toBe(false);
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info.mock.calls[0]?.[1]?.extra).toEqual({
+      definition: 'cdc_query_wonder',
+      field: 'database',
+      sent: 'D158',
+      normalized: 'underlying_2018_2024',
+    });
+    expect(recorded).toHaveLength(1);
+  });
 
   describe('with CDC_NORMALIZE_INPUT_CASE off', () => {
     beforeEach(() => {
@@ -244,6 +267,15 @@ describe('caseNormalizedString', () => {
     it('still accepts a value already in the advertised case', () => {
       expect(schemas.icd10.parse('X40-X49')).toBe('X40-X49');
       expect(schemas.datasetId.parse('bi63-dtpu')).toBe('bi63-dtpu');
+    });
+
+    it.each(['D76', 'd76'])('rejects the database code %s without telemetry', (database) => {
+      expect(queryWonder.input.safeParse({ database }).success).toBe(false);
+      expect(queryWonder.input.parse({ database: 'underlying_1999_2020' }).database).toBe(
+        'underlying_1999_2020',
+      );
+      expect(info).not.toHaveBeenCalled();
+      expect(recorded).toEqual([]);
     });
   });
 

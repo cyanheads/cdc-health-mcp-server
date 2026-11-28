@@ -6,7 +6,10 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { caseNormalizedString } from '@/mcp-server/schemas/case-normalized-string.js';
+import {
+  caseNormalizedString,
+  normalizeInputCase,
+} from '@/mcp-server/schemas/case-normalized-string.js';
 import { getCanvas } from '@/services/canvas-accessor.js';
 import { MAX_STAGED_TABLES, stagedTable, stageTable } from '@/services/wonder/staged-table.js';
 import {
@@ -18,6 +21,7 @@ import {
   WONDER_CAUSE_GROUPINGS,
   WONDER_DATABASE_SPECS,
   WONDER_DATABASES,
+  WONDER_DEFAULT_DATABASE,
   WONDER_GROUP_BY,
   WONDER_LAG_WINDOW_DAYS,
   WONDER_LAG_WITHHELD_CAUSE,
@@ -44,6 +48,17 @@ import { escapeTableCell, markdownCodeSpan } from '@/utils/markdown.js';
  * case, so a lowercase letter is uppercased before the check rather than rejected.
  */
 const ICD10_CODE_OR_RANGE = /^[A-Z][0-9]{2}(\.[0-9]+)?(-[A-Z][0-9]{2}(\.[0-9]+)?)?$/;
+
+const DATABASE_BY_CODE = new Map(
+  WONDER_DATABASES.map((database) => [WONDER_DATABASE_SPECS[database].id, database]),
+);
+
+function normalizeDatabase(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  return normalizeInputCase(value, { definition: 'cdc_query_wonder', field: 'database' }, (sent) =>
+    DATABASE_BY_CODE.get(sent.toUpperCase()),
+  );
+}
 
 /**
  * Most entries one cause list may carry. WONDER publishes no cap on finder values; the longest
@@ -263,7 +278,7 @@ function provisionalLagNotices({
   mcdCauses,
   monthGrouped,
   years,
-}: ProvisionalLagInput): string[] {
+}: ProvisionalLagInput): { notices: string[]; withheldPeriod?: string } {
   const through = dataThrough ? new Date(`${dataThrough}T00:00:00Z`) : undefined;
   const cutoff = through && new Date(through.getTime() - WONDER_LAG_WINDOW_DAYS * 86_400_000);
   const throughYear = through?.getUTCFullYear() ?? lastYear;
@@ -288,19 +303,22 @@ function provisionalLagNotices({
     causeGroupings.length > 0 &&
     (causes.length === 0 || reachesLagWithheldCause(causes, 'underlying'));
   if ((filterReaches || groupingReaches) && years.to >= cutoffYear && years.from <= throughYear) {
-    const window =
-      through && cutoff
-        ? `after ${longDate(cutoff)} — the 24 weeks before ${longDate(through)} —`
-        : 'in the 24 weeks before the provisional data ends,';
-    const period = cutoff ? `any period after ${longDate(cutoff)}` : 'those weeks';
+    const withheldPeriod = cutoff
+      ? `after ${longDate(cutoff)}`
+      : 'in the 24 weeks before the provisional data ends';
+    const window = through
+      ? `${withheldPeriod} — the 24 weeks before ${longDate(through)} —`
+      : `${withheldPeriod},`;
+    const period = cutoff ? `any period ${withheldPeriod}` : 'those weeks';
     const shortfall = filterReaches
       ? `the cause filter here misses them and its counts and rates for ${period} run low`
       : `the ${causeGroupings.join(' and ')} rows for those causes miss them and their counts and rates for ${period} run low — the withheld deaths fill a row of their own by ICD chapter or sub-chapter, and a ranking across causes places those causes lower than their full count would`;
     notices.push(
       `CDC withholds the cause of external-cause (V01-Y89), sudden-death (R95, R96) and drug-poisoning (T36-T50) deaths ${window} counting them under "${WONDER_LAG_WITHHELD_CAUSE}" until their cause is released, so ${shortfall}. Query cause_icd10 "${WONDER_LAG_WITHHELD_CAUSE}" on this database for the count withheld across all three: it spans every withheld cause at once, so it bounds what any one filter or cause row is missing and is never added to that filter's or row's count.`,
     );
+    return { notices, withheldPeriod };
   }
-  return notices;
+  return { notices };
 }
 
 /**
@@ -356,8 +374,7 @@ export const queryWonder = tool('cdc_query_wonder', {
 
   input: z.object({
     database: z
-      .enum(WONDER_DATABASES)
-      .default('underlying_1999_2020')
+      .preprocess(normalizeDatabase, z.enum(WONDER_DATABASES).default(WONDER_DEFAULT_DATABASE))
       .describe(
         'Which WONDER mortality database to query. "underlying_1999_2020" (D76) is final data for 1999–2020 and the default. "provisional" (D176) runs 2018 through the current year, updated weekly; its latest year is partial — deaths only through the data-through date the response names, against a full-year population — so its counts and rates read low next to a finished year, and a notice says so whenever the years queried include it. "underlying_2018_2024" (D158) is settled data for 2018–2024. "multiple_1999_2020" (D77) and "multiple_2018_2024" (D157) record every cause listed on the death certificate; without an mcd_icd10 filter they return the same figures as the underlying-cause database for the same era, so pick one only to use that filter. The two 1999–2020 databases report race in CDC\'s four bridged groups and the other three in six single-race groups, so figures broken out by race are not comparable between the two families.',
       ),
@@ -474,7 +491,7 @@ export const queryWonder = tool('cdc_query_wonder', {
     messages: z
       .array(z.string())
       .describe(
-        'Every message CDC attached to this table, verbatim apart from links, which are kept as Markdown links; empty when it attached none. Some say rows were withheld before the table was sent — "Rows with zero Deaths are hidden." and "Rows with suppressed Deaths are hidden." — and others withhold nothing, such as the note that a leading_causes table is ordered by deaths. A withheld row is absent from rows entirely, with nothing in the table marking the gap. A stratum hidden for zero deaths recorded none, so deaths summed from rows stay complete; while the suppressed-deaths message is present, a stratum missing from rows may have been dropped rather than unobserved, and any count, ranking, or completeness claim drawn from rows is partial. The notice says which reading applies.',
+        'Every message CDC attached to this table, verbatim apart from links, which are kept as Markdown links; empty when it attached none. Some say rows were withheld before the table was sent — "Rows with zero Deaths are hidden." and "Rows with suppressed Deaths are hidden." — and others withhold nothing, such as the note that a leading_causes table is ordered by deaths. A withheld row is absent from rows entirely. A zero-only message means CDC tabulated no deaths for the omitted stratum. For queries affected by the provisional cause lag, missing strata in that window may include deaths CDC counted under "999--999". A suppression message means counts, rankings, and completeness claims drawn from rows are partial. The notice says which reading applies.',
       ),
     suppressedCount: z
       .number()
@@ -722,11 +739,9 @@ export const queryWonder = tool('cdc_query_wonder', {
     /**
      * CDC's statements that it withheld whole rows, and what they mean for the counts. A stratum
      * hidden for recording zero deaths takes nothing from the deaths in `rows`; one hidden for a
-     * suppressed count does, and so does one hidden for a reason CDC does not name. Which reading
-     * applies keys on the messages alone — never on the row count or the cause filter. The row
-     * count decides only where it is said: an empty table hidden for zero deaths alone says it in
-     * its empty-table sentence, having no rows to sum, and every other table in the hidden-rows
-     * clause below.
+     * suppressed count does, and so does one hidden for a reason CDC does not name. A zero
+     * tabulated during the provisional cause lag can still omit deaths reassigned to the
+     * withheld-cause marker.
      */
     const hiddenRows = result.messages.flatMap((message) => {
       const kind = hiddenRowsKind(message);
@@ -734,6 +749,22 @@ export const queryWonder = tool('cdc_query_wonder', {
     });
     const zeroDeathsOnly =
       hiddenRows.length > 0 && hiddenRows.every(({ kind }) => kind === 'zero_deaths');
+    const provisionalLag =
+      input.database === 'provisional'
+        ? provisionalLagNotices({
+            causeGroupings: input.group_by.filter((dim) => WONDER_CAUSE_GROUPINGS.has(dim)),
+            causes,
+            dataThrough: result.dataThrough,
+            lastYear: spec.lastYear,
+            mcdCauses,
+            monthGrouped: input.group_by.includes('month'),
+            years: input.year_range ?? { from: spec.firstYear, to: spec.lastYear },
+          })
+        : undefined;
+    const withheldPeriod = provisionalLag?.withheldPeriod;
+    const zeroDuringLag = withheldPeriod
+      ? `Missing strata covering time ${withheldPeriod} may include deaths CDC counted under "${WONDER_LAG_WITHHELD_CAUSE}".`
+      : undefined;
 
     /**
      * Every piece of guidance for this response, in reading order: where the page sits in the
@@ -750,7 +781,9 @@ export const queryWonder = tool('cdc_query_wonder', {
         );
       } else if (zeroDeathsOnly) {
         notices.push(
-          'No rows came back because CDC recorded no deaths for this combination: the only rows it reported withholding are strata with zero deaths.',
+          zeroDuringLag
+            ? `No rows came back. CDC hid strata where it tabulated zero deaths. ${zeroDuringLag}`
+            : 'No rows came back because CDC recorded no deaths for this combination: the only rows it reported withholding are strata with zero deaths.',
         );
       } else {
         notices.push(
@@ -793,7 +826,8 @@ export const queryWonder = tool('cdc_query_wonder', {
       notices.push(
         `CDC withheld whole rows from this table — ${hiddenRows.map(({ message }) => message).join(' ')} (that is CDC's own wording, aimed at its web form; this tool has no input that unhides them). ${
           zeroDeathsOnly
-            ? 'Each withheld stratum recorded zero deaths, so a stratum you expected and do not see had none and deaths summed from rows are complete; population summed from rows leaves those strata out.'
+            ? (zeroDuringLag ??
+              'Each withheld stratum recorded zero deaths, so a stratum you expected and do not see had none and deaths summed from rows are complete; population summed from rows leaves those strata out.')
             : 'The withheld rows are absent from rows with nothing marking the gap, so a stratum you expected and do not see may have been dropped rather than unobserved; treat counts, rankings, and completeness claims drawn from rows as partial.'
         }`,
       );
@@ -814,28 +848,14 @@ export const queryWonder = tool('cdc_query_wonder', {
     // A multiple-cause database with no multiple-cause filter counts each death once by its
     // underlying cause, so where an underlying-cause database covers the same years it returns
     // that one's figures to the digit. The provisional database has no such twin.
-    const twin =
-      spec.underlyingCauseTwin && mcdCauses.length === 0
-        ? wonderDatabaseSpec(spec.underlyingCauseTwin)
-        : undefined;
-    if (twin) {
+    const twinDatabase = spec.underlyingCauseTwin;
+    if (twinDatabase && mcdCauses.length === 0) {
+      const twin = wonderDatabaseSpec(twinDatabase);
       notices.push(
-        `${spec.id} records every cause listed on the death certificate, but with no mcd_icd10 filter it counts each death once by its underlying cause — these figures match what ${twin.id} (${twin.title}) returns for the same years. Add mcd_icd10 to count deaths with a condition recorded anywhere on the certificate, or switch to ${twin.id}.`,
+        `${spec.id} records every cause listed on the death certificate, but with no mcd_icd10 filter it counts each death once by its underlying cause — these figures match what ${twin.id} (${twin.title}) returns for the same years. Add mcd_icd10 to count deaths with a condition recorded anywhere on the certificate, or switch to database "${twinDatabase}" (${twin.id}).`,
       );
     }
-    if (input.database === 'provisional') {
-      notices.push(
-        ...provisionalLagNotices({
-          causeGroupings: input.group_by.filter((dim) => WONDER_CAUSE_GROUPINGS.has(dim)),
-          causes,
-          dataThrough: result.dataThrough,
-          lastYear: spec.lastYear,
-          mcdCauses,
-          monthGrouped: input.group_by.includes('month'),
-          years: input.year_range ?? { from: spec.firstYear, to: spec.lastYear },
-        }),
-      );
-    }
+    if (provisionalLag) notices.push(...provisionalLag.notices);
     ctx.enrich.total(total);
     /**
      * `enrich.truncated()` writes `notice` itself and last-wins over `enrich.notice`, so the

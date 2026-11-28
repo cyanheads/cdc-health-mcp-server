@@ -22,7 +22,7 @@ const ServerConfigSchema = z.object({
     .stringbool()
     .default(true)
     .describe(
-      'Fold the letter case of ICD-10 codes and four-by-four dataset IDs before their pattern check',
+      'Fold ICD-10 codes and dataset IDs, and accept case-insensitive WONDER database code aliases',
     ),
 });
 

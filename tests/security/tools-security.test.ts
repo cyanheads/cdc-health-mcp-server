@@ -830,8 +830,14 @@ describe('Security — input validation', () => {
       expect(input.offset).toBe(0);
     });
 
-    it.each(['D76', 'D176', 'natality', '*All*'])('rejects database %j', (database) => {
-      /** The database selects the upstream URL path segment; only the enum may reach it. */
+    it.each([
+      ['D76', 'underlying_1999_2020'],
+      ['D176', 'provisional'],
+    ])('resolves the public code %s to its configured database', (database, canonical) => {
+      expect(queryWonder.input.parse({ database }).database).toBe(canonical);
+    });
+
+    it.each(['D999', 'D0176', 'natality', '*All*'])('rejects database %j', (database) => {
       expect(() => queryWonder.input.parse({ database })).toThrow();
     });
 

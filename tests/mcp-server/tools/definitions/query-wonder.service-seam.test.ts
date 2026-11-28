@@ -319,6 +319,11 @@ describe('cdc_query_wonder over the real service', () => {
       "The provisional database holds 2026 only through October 17, 2026: deaths for 2026 cover part of the year while its population is the full-year estimate, so counts and rates that include 2026 read low, and neither compares with a finished year's.";
     const LAG_AFTER_MAY_2 =
       'CDC withholds the cause of external-cause (V01-Y89), sudden-death (R95, R96) and drug-poisoning (T36-T50) deaths after May 2, 2026 — the 24 weeks before October 17, 2026 — counting them under "999--999" until their cause is released, so the cause filter here misses them and its counts and rates for any period after May 2, 2026 run low. Query cause_icd10 "999--999" on this database for the count withheld across all three: it spans every withheld cause at once, so it bounds what any one filter or cause row is missing and is never added to that filter\'s or row\'s count.';
+    // Replay a captured table with the zero-only message observed on the monthly overdose query.
+    const ZERO_ONLY_LAG_TABLE = fixture('d176-overdose-2025-2026-lag.response.xml').replace(
+      '</page>',
+      '<message>Rows with zero Deaths are hidden.</message></page>',
+    );
 
     async function replay(file: string, input: Record<string, unknown>) {
       vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(fixture(file)));
@@ -356,6 +361,68 @@ describe('cdc_query_wonder over the real service', () => {
       expect(text).toContain(PARTIAL_2026);
       expect(text).toContain(LAG_AFTER_MAY_2);
     });
+
+    it.each([
+      { case: 'before the cutoff year', cause_icd10: OVERDOSE, to: 2025 },
+      { case: 'with all causes', cause_icd10: undefined, to: 2026 },
+    ])('preserves true-zero guidance $case', async ({ cause_icd10, to }) => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(ZERO_ONLY_LAG_TABLE));
+      const result = await runToolContract(queryWonder, {
+        database: 'provisional',
+        cause_icd10,
+        year_range: { from: 2025, to },
+      });
+      const guidance = 'summed from rows are complete';
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(guidance) });
+      expect(contentText(result)).toContain(guidance);
+    });
+
+    it.each([
+      { limit: 1, offset: 0, pagination: 'Showing rows 1–1 of 2' },
+      { limit: 1, offset: 1, pagination: 'the end of the table' },
+      { limit: 1, offset: 2, pagination: 'is past the end of this table' },
+    ])(
+      'qualifies missing rows inside the cutoff window at offset $offset',
+      async ({ limit, offset, pagination }) => {
+        vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(ZERO_ONLY_LAG_TABLE));
+        const result = await runToolContract(queryWonder, {
+          database: 'provisional',
+          cause_icd10: OVERDOSE,
+          year_range: { from: 2025, to: 2026 },
+          limit,
+          offset,
+        });
+        const sc = result.structuredContent as { notice: string; messages: string[] };
+        expect(sc.messages).toEqual(['Rows with zero Deaths are hidden.']);
+        expect(sc.notice).toContain(pagination);
+        expect(sc.notice).toContain('may include deaths CDC counted under "999--999"');
+        expect(sc.notice).toContain('May 2, 2026');
+        expect(sc.notice).not.toContain('summed from rows are complete');
+        expect(contentText(result)).toContain(sc.notice);
+      },
+    );
+
+    it.each([true, false])(
+      'qualifies an empty table with a zero-only message (dated: %s)',
+      async (dated) => {
+        const body = fixture('d76-c61-female-2019-zero-rows-hidden.response.xml').replace(
+          ' vintage="2020"',
+          dated ? ' vintage="October 17, 2026 as of October 25, 2026"' : '',
+        );
+        vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body));
+        const result = await runToolContract(queryWonder, {
+          database: 'provisional',
+          cause_icd10: OVERDOSE,
+          year_range: { from: 2025, to: 2026 },
+        });
+        const sc = result.structuredContent as { rows: unknown[]; notice: string };
+        expect(sc.rows).toEqual([]);
+        expect(sc.notice).toContain('may include deaths CDC counted under "999--999"');
+        expect(sc.notice).toContain(dated ? 'May 2, 2026' : '24 weeks before');
+        expect(sc.notice).not.toContain('CDC recorded no deaths');
+        expect(contentText(result)).toContain(sc.notice);
+      },
+    );
 
     describe('a month grouping', () => {
       /** Data through October 17, 2026: October holds 17 days' deaths beside September's 30. */

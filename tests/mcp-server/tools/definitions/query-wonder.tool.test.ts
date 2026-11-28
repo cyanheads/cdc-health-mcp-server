@@ -1267,8 +1267,8 @@ describe('cdc_query_wonder', () => {
       expect(queryWonder.input.parse({}).database).toBe('underlying_1999_2020');
     });
 
-    it('rejects a database the enum does not list', () => {
-      expect(() => queryWonder.input.parse({ database: 'D176' })).toThrow();
+    it('rejects unknown codes and database names', () => {
+      expect(() => queryWonder.input.parse({ database: 'D999' })).toThrow();
       expect(() => queryWonder.input.parse({ database: 'natality' })).toThrow();
     });
 
