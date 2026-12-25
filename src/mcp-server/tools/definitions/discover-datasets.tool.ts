@@ -5,6 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { blankAsUndefined, blankListAsUndefined } from '@/mcp-server/schemas/blank-as-unset.js';
 import { getSocrataService } from '@/services/socrata/socrata-service.js';
 import {
   CATALOG_ASSET_TYPES,
@@ -157,19 +158,16 @@ export const discoverDatasets = tool('cdc_discover_datasets', {
     {
       reason: 'invalid_query',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Catalog API returned 400 — typically a malformed query or invalid filter value.',
+      when: 'Catalog API returned 400 for a malformed query or invalid filter, or 403 refusing the wording of the query.',
       recovery:
-        'Check that category names and tag values match what the catalog accepts; try removing filters to confirm basic discovery works.',
+        'Check that category names and tag values match what the catalog accepts, or reword query to drop markup, tautologies, or file paths; try removing filters to confirm basic discovery works.',
     },
   ],
 
   input: z.object({
-    domain: z
-      .enum(CDC_SOCRATA_DOMAINS)
-      .default('data.cdc.gov')
-      .describe(
-        'CDC Socrata host to search. "data.cdc.gov" (default) and "chronicdata.cdc.gov" front the same catalog and return the same entries, so switching hosts neither widens nor narrows a search — chronic-disease and small-area collections such as PLACES, the Heart Disease & Stroke Atlas, and Environmental Public Health Tracking are found from either.',
-      ),
+    domain: blankAsUndefined(z.enum(CDC_SOCRATA_DOMAINS).default('data.cdc.gov')).describe(
+      'CDC Socrata host to search. "data.cdc.gov" (default) and "chronicdata.cdc.gov" front the same catalog and return the same entries, so switching hosts neither widens nor narrows a search — chronic-disease and small-area collections such as PLACES, the Heart Disease & Stroke Atlas, and Environmental Public Health Tracking are found from either.',
+    ),
     query: z
       .string()
       .optional()
@@ -188,12 +186,9 @@ export const discoverDatasets = tool('cdc_discover_datasets', {
       .describe(
         'Filter by domain tags (e.g., ["covid19", "surveillance"]). Tags widen the search instead of narrowing it — a dataset matches when it carries any one of them, so every tag added returns more results, and an unrecognized tag matches nothing and leaves the result set unchanged. Values match the catalog\'s own tag vocabulary, case-insensitively; call cdc_list_catalog_vocabulary for the values in use with their entry counts, or read the tags field on any result. To narrow, combine tags with query or category, which intersect with the tag set.',
       ),
-    asset_types: z
-      .array(z.enum(CATALOG_ASSET_TYPES))
-      .optional()
-      .describe(
-        'Limit the search to these catalog asset types, spelled as assetType reports them. An entry matches when it is any one of them, and totalCount counts only those; ["dataset", "filter"] returns just the entries with rows to query. Omitted or [] searches every type.',
-      ),
+    asset_types: blankListAsUndefined(z.array(z.enum(CATALOG_ASSET_TYPES)).optional()).describe(
+      'Limit the search to these catalog asset types, spelled as assetType reports them. An entry matches when it is any one of them, and totalCount counts only those; ["dataset", "filter"] returns just the entries with rows to query. Omitted or [] searches every type.',
+    ),
     limit: z
       .number()
       .int()
@@ -212,12 +207,11 @@ export const discoverDatasets = tool('cdc_discover_datasets', {
       .describe(
         `Pagination offset for browsing beyond first page (max 9999). offset plus limit must not exceed ${CATALOG_PAGE_WINDOW_MAX}; both CDC portals hold well under two thousand entries, so offsets near that ceiling page past the end of the catalog.`,
       ),
-    order: z
-      .enum(['dataset_id', 'relevance'])
-      .optional()
-      .describe(
-        'Result ordering. Defaults to "relevance" when query is set and to "dataset_id" otherwise, at every offset; an explicit value always wins. "relevance" ranks the best matches for the query first, but its order varies between calls, so paging a relevance search by offset can repeat or skip entries. "dataset_id" sorts by each entry\'s catalog ID — a stable order whose offset pages walk every match exactly once.',
-      ),
+    order: blankAsUndefined(
+      z.enum(['dataset_id', 'relevance', 'updated', 'created']).optional(),
+    ).describe(
+      'Result ordering. Defaults to "relevance" when query is set and to "dataset_id" otherwise, at every offset; an explicit value always wins. "relevance" ranks best query matches first. "updated" sorts newest catalog update first by catalogUpdatedAt (which includes metadata edits and often differs from updatedAt, the last data update, so updatedAt may appear out of order). "created" sorts newest entries first by createdAt. Relevance and time orders can shift between calls, so offset paging can repeat or skip entries; "dataset_id" sorts stably so offset pages walk every match once.',
+    ),
   }),
 
   output: z.object({
@@ -299,6 +293,18 @@ export const discoverDatasets = tool('cdc_discover_datasets', {
                 `First ${COLUMN_SAMPLE_MAX} column field names as a preview. Call cdc_get_dataset_schema for the full column list with data types.`,
               ),
             updatedAt: z.string().optional().describe('Last data update timestamp when provided.'),
+            catalogUpdatedAt: z
+              .string()
+              .optional()
+              .describe(
+                'Last catalog entry update timestamp when provided (includes metadata edits; sorted by order: "updated").',
+              ),
+            createdAt: z
+              .string()
+              .optional()
+              .describe(
+                'Catalog entry creation timestamp when provided (sorted by order: "created").',
+              ),
             pageViews: z.number().optional().describe('Total page views when provided.'),
           })
           .describe('A single dataset catalog entry.'),
@@ -318,7 +324,7 @@ export const discoverDatasets = tool('cdc_discover_datasets', {
       .string()
       .optional()
       .describe(
-        'Guidance on an empty page — the catalog values closest to a category or tag filter that matched nothing, how to broaden the search, or where the result set ends — and, on a relevance-ordered page with matches past it, that offset paging can repeat or skip entries.',
+        'Guidance on an empty page — the catalog values closest to a category or tag filter that matched nothing, how to broaden the search, or where the result set ends — and, on a relevance- or time-ordered page with matches past it, that offset paging can repeat or skip entries.',
       ),
   },
 
@@ -480,14 +486,21 @@ export const discoverDatasets = tool('cdc_discover_datasets', {
     }
 
     /**
-     * Relevance order differs between identical calls, not only across pages, so an offset walk
-     * under it repeats and skips entries. Said only while matches remain past this page — a page
-     * that reaches the last match has nothing left to walk.
+     * Relevance and time orders can shift between calls, so an offset walk under them can repeat
+     * or skip entries. Said only while matches remain past this page — a page that reaches the
+     * last match has nothing left to walk.
      */
-    if (order === 'relevance' && result.totalCount > input.offset + result.datasets.length) {
-      segments.push(
-        `Results are ranked by relevance, which varies between calls, so paging this search by offset can repeat or skip entries. Pass order: "dataset_id" to walk all ${result.totalCount} matches in a stable order.`,
-      );
+    if (result.totalCount > input.offset + result.datasets.length) {
+      if (order === 'relevance') {
+        segments.push(
+          `Results are ranked by relevance, which varies between calls, so paging this search by offset can repeat or skip entries. Pass order: "dataset_id" to walk all ${result.totalCount} matches in a stable order.`,
+        );
+      } else if (order === 'updated' || order === 'created') {
+        const sortLabel = order === 'updated' ? 'last catalog update' : 'creation date';
+        segments.push(
+          `Results are ordered by ${sortLabel}, which can shift as entries update between calls, so paging by offset can repeat or skip entries. Pass order: "dataset_id" to walk all ${result.totalCount} matches in a stable order.`,
+        );
+      }
     }
 
     if (segments.length > 0) ctx.enrich.notice(segments.join(' '));
@@ -530,6 +543,8 @@ export const discoverDatasets = tool('cdc_discover_datasets', {
             }
           : {}),
         ...(d.updatedAt ? { updatedAt: d.updatedAt } : {}),
+        ...(d.catalogUpdatedAt ? { catalogUpdatedAt: d.catalogUpdatedAt } : {}),
+        ...(d.createdAt ? { createdAt: d.createdAt } : {}),
         ...(typeof d.pageViews === 'number' ? { pageViews: d.pageViews } : {}),
       };
     });
@@ -554,9 +569,18 @@ export const discoverDatasets = tool('cdc_discover_datasets', {
     for (const d of result.datasets) {
       lines.push(`### ${escapeMarkdownText(d.name, 'heading')}`);
       const views = typeof d.pageViews === 'number' ? d.pageViews.toLocaleString() : '—';
-      lines.push(
-        `**ID:** ${markdownCodeSpan(d.id)} | **Type:** ${field(d.assetType)} | **Category:** ${field(d.category)} | **Updated:** ${field(d.updatedAt)} | **Views:** ${views}`,
-      );
+      const meta = [
+        `**ID:** ${markdownCodeSpan(d.id)}`,
+        `**Type:** ${field(d.assetType)}`,
+        `**Category:** ${field(d.category)}`,
+        `**Updated:** ${field(d.updatedAt)}`,
+        ...(d.catalogUpdatedAt
+          ? [`**Catalog updated:** ${escapeMarkdownText(d.catalogUpdatedAt)}`]
+          : []),
+        ...(d.createdAt ? [`**Created:** ${escapeMarkdownText(d.createdAt)}`] : []),
+        `**Views:** ${views}`,
+      ];
+      lines.push(meta.join(' | '));
       if (d.description) lines.push(escapeMarkdownText(d.description, 'line'));
       if (d.tags && d.tags.length > 0) {
         lines.push(`**Tags:** ${d.tags.map((t) => escapeMarkdownText(t)).join(', ')}`);

@@ -47,8 +47,10 @@ describe('cdc_get_dataset_schema', () => {
     expect(result.name).toBe('Diabetes Mortality');
     expect(result.rowCount).toBe(50000);
     expect(result.columns).toHaveLength(3);
-    // Default domain is threaded as the third argument.
-    expect(mockGetMetadata).toHaveBeenCalledWith('bi63-dtpu', ctx.signal, 'data.cdc.gov');
+    // Default domain and includeValues=false are threaded through.
+    expect(mockGetMetadata).toHaveBeenCalledWith('bi63-dtpu', ctx.signal, 'data.cdc.gov', {
+      includeValues: false,
+    });
   });
 
   describe('parentId', () => {
@@ -250,7 +252,9 @@ describe('cdc_get_dataset_schema', () => {
     });
     await getDatasetSchema.handler(input, ctx);
 
-    expect(mockGetMetadata).toHaveBeenCalledWith('swc5-untb', ctx.signal, 'chronicdata.cdc.gov');
+    expect(mockGetMetadata).toHaveBeenCalledWith('swc5-untb', ctx.signal, 'chronicdata.cdc.gov', {
+      includeValues: false,
+    });
   });
 
   it('defaults domain to data.cdc.gov', () => {
@@ -608,15 +612,14 @@ describe('cdc_get_dataset_schema', () => {
           'th',
           'td',
           'code',
+          'br',
         ]),
       ).toEqual([]);
       expect(readBack(html.match(/<h2>([\s\S]*?)<\/h2>/)?.[1] ?? '')).toBe(meta.name);
       expect(readBack(html.match(/<\/h2>\s*<p>([\s\S]*?)<\/p>/)?.[1] ?? '')).toBe(meta.description);
-      expect(renderedCells(html).map(readBack)).toEqual([
-        'a|b',
-        '<b>text</b>',
-        'Rate *per* 100k # heading | pipe',
-      ]);
+      const cells = renderedCells(html);
+      expect(cells.slice(0, 2).map(readBack)).toEqual(['a|b', '<b>text</b>']);
+      expect(cells[2]).toBe('Rate *per* 100k<br><br># heading | pipe');
     });
 
     it('links a URL in the description and a column description to the address it spells', () => {
@@ -647,6 +650,204 @@ describe('cdc_get_dataset_schema', () => {
       const html = renderMarkdown(contentText(result));
       const quote = html.match(/<blockquote>([\s\S]*?)<\/blockquote>/)?.[1] ?? '';
       expect(readBack(quote)).toContain('Showing columns 1–1 of 3.');
+    });
+
+    it('keeps absent col.name as empty cell and multiline col.name as JSON code span (characterization)', () => {
+      const html = rendered({
+        name: 'Names',
+        columns: [
+          { fieldName: 'a', name: 'Line 1\nLine 2', dataType: 'text', description: 'Desc A' },
+          { fieldName: 'b', dataType: 'text', description: 'Desc B' },
+        ],
+      });
+      const cells = renderedCells(html);
+      expect(cells[1]).toBe('<code>&quot;Line 1\\nLine 2&quot;</code>');
+      expect(cells[5]).toBe('');
+    });
+
+    it('preserves multiline column descriptions with <br> while escaping literal <br> (#103)', () => {
+      const html = rendered({
+        name: 'Multiline Descriptions',
+        columns: [
+          {
+            fieldName: 'administered_unk_manuf',
+            dataType: 'text',
+            description:
+              'Type of date on COVID Tracker:\n"Admin" = Date of Administration \n"Report" = Date of Report',
+          },
+          {
+            fieldName: 'literal_br',
+            dataType: 'text',
+            description: 'literal <br> tag\n\nsecond paragraph',
+          },
+          {
+            fieldName: 'blank_desc',
+            dataType: 'text',
+            description: '   \n   ',
+          },
+        ],
+      });
+      const cells = renderedCells(html);
+      expect(cells[2]).toBe(
+        'Type of date on COVID Tracker:<br>&quot;Admin&quot; = Date of Administration<br>&quot;Report&quot; = Date of Report',
+      );
+      expect(cells[5]).toBe('literal &lt;br&gt; tag<br><br>second paragraph');
+      expect(cells[8]).toBe('—');
+    });
+  });
+
+  describe('footnotes (#107)', () => {
+    it('surfaces footnotes on structuredContent and under **Footnotes** blockquote in content[]', async () => {
+      const footnotes =
+        '*Estimates are provisional.\n1. Excludes territories.\nSee https://data.cdc.gov/dataset/DQS-Footnote-Lookup/9xt5-u42s';
+      mockGetMetadata.mockResolvedValue({ ...sampleMetadata, footnotes });
+      const result = await runToolContract(getDatasetSchema, { datasetId: 'ijqb-a7ye' });
+
+      expect(result.structuredContent).toMatchObject({ footnotes });
+      const text = contentText(result);
+      expect(text).toContain('\n\n**Footnotes**\n\n> ');
+      const html = renderMarkdown(text);
+      expect(html).not.toContain('<ul>');
+      expect(html).not.toContain('<ol>');
+      expect(html).toContain(
+        '<a href="https://data.cdc.gov/dataset/DQS-Footnote-Lookup/9xt5-u42s">https://data.cdc.gov/dataset/DQS-Footnote-Lookup/9xt5-u42s</a>',
+      );
+      const quote = html.match(/<blockquote>([\s\S]*?)<\/blockquote>/)?.[1] ?? '';
+      expect(readBack(quote)).toContain('*Estimates are provisional.');
+      expect(readBack(quote)).toContain('1. Excludes territories.');
+    });
+
+    it('omits footnotes and the Footnotes section when absent', async () => {
+      mockGetMetadata.mockResolvedValue(sampleMetadata);
+      const result = await runToolContract(getDatasetSchema, { datasetId: 'bi63-dtpu' });
+      expect(result.structuredContent).not.toHaveProperty('footnotes');
+      expect(contentText(result)).not.toContain('**Footnotes**');
+    });
+  });
+
+  describe('include_values (#108)', () => {
+    it('stays byte-identical when include_values is omitted or false', async () => {
+      mockGetMetadata.mockResolvedValue(sampleMetadata);
+      const omitted = await runToolContract(getDatasetSchema, { datasetId: 'ijqb-a7ye' });
+      const explicitFalse = await runToolContract(getDatasetSchema, {
+        datasetId: 'ijqb-a7ye',
+        include_values: false,
+      });
+
+      expect(explicitFalse.structuredContent).toEqual(omitted.structuredContent);
+      expect(contentText(explicitFalse)).toBe(contentText(omitted));
+      expect(contentText(omitted)).not.toContain('| Values |');
+    });
+
+    it('passes includeValues: true and renders Values column with literal code spans and ellipsis', async () => {
+      mockGetMetadata.mockResolvedValue({
+        name: 'Kindergarten Vaccination',
+        columns: [
+          {
+            fieldName: 'vaccine',
+            dataType: 'text',
+            description: 'Vaccine type',
+            values: ['DTP, DTaP, or DT', 'MMR'],
+            valuesComplete: true,
+          },
+          {
+            fieldName: 'dose',
+            dataType: 'text',
+            description: 'Dose',
+            values: ['', '1 Dose'],
+            valuesComplete: true,
+          },
+          {
+            fieldName: 'survey_type',
+            dataType: 'text',
+            description: 'Survey',
+            values: ['Census', 'Census '],
+            valuesComplete: false,
+          },
+          {
+            fieldName: 'rate',
+            dataType: 'number',
+            description: 'Coverage rate',
+          },
+        ],
+      });
+
+      const result = await runToolContract(getDatasetSchema, {
+        datasetId: 'ijqb-a7ye',
+        include_values: true,
+      });
+
+      expect(mockGetMetadata).toHaveBeenCalledWith('ijqb-a7ye', expect.anything(), 'data.cdc.gov', {
+        includeValues: true,
+      });
+      const wire = getDatasetSchema.output.parse(result.structuredContent);
+      expect(wire.columns[0]).toMatchObject({
+        values: ['DTP, DTaP, or DT', 'MMR'],
+        valuesComplete: true,
+      });
+      expect(wire.columns[2]).toMatchObject({
+        values: ['Census', 'Census '],
+        valuesComplete: false,
+      });
+      expect(wire.columns[3]).not.toHaveProperty('values');
+
+      const text = contentText(result);
+      expect(text).toContain('| Column | Type | Description | Values |');
+      expect(text).toContain('`DTP, DTaP, or DT`, `MMR`');
+      expect(text).toContain('`""`, `1 Dose`');
+      expect(text).toContain('`Census`, `"Census "`, …');
+      expect(text).toContain('| `rate` | number | Coverage rate | — |');
+
+      const html = renderMarkdown(text);
+      const cells = renderedCells(html);
+      expect(cells[3]).toBe('<code>DTP, DTaP, or DT</code>, <code>MMR</code>');
+      expect(cells[7]).toBe('<code>&quot;&quot;</code>, <code>1 Dose</code>');
+      expect(cells[11]).toBe('<code>Census</code>, <code>&quot;Census &quot;</code>, …');
+      expect(cells[15]).toBe('—');
+    });
+
+    it('omits the Values column when include_values is true but no column on the page has cached values', async () => {
+      mockGetMetadata.mockResolvedValue({
+        name: 'Filter Asset',
+        columns: [{ fieldName: 'state', dataType: 'text', description: 'State' }],
+      });
+      const result = await runToolContract(getDatasetSchema, {
+        datasetId: 's2qv-b27b',
+        include_values: true,
+      });
+      expect(contentText(result)).not.toContain('| Values |');
+    });
+
+    it('documents cache staleness and GROUP BY fallback in include_values and valuesComplete', () => {
+      const inputDesc = getDatasetSchema.input.shape.include_values.description ?? '';
+      const colShape = getDatasetSchema.output.shape.columns.element.shape;
+      expect(inputDesc).toMatch(/cache/i);
+      expect(colShape.valuesComplete.description).toMatch(/cache/i);
+      expect(colShape.valuesComplete.description).toMatch(/GROUP BY/i);
+    });
+  });
+
+  describe('blank domain (#113)', () => {
+    it('treats blank or whitespace-only domain as default while preserving explicit and null domain', async () => {
+      mockGetMetadata.mockResolvedValue(sampleMetadata);
+      for (const domain of ['', '   ', null]) {
+        const result = await runToolContract(getDatasetSchema, {
+          datasetId: 'bi63-dtpu',
+          domain: domain as never,
+        });
+        expect(result.isError).toBeFalsy();
+        expect(mockGetMetadata).toHaveBeenLastCalledWith(
+          'bi63-dtpu',
+          expect.anything(),
+          'data.cdc.gov',
+          expect.anything(),
+        );
+      }
+      const chronic = await runToolContract(getDatasetSchema, {
+        datasetId: 'bi63-dtpu',
+        domain: 'chronicdata.cdc.gov',
+      });
+      expect(chronic.isError).toBeFalsy();
     });
   });
 });

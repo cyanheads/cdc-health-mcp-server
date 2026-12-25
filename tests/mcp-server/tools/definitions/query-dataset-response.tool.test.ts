@@ -1,6 +1,6 @@
 /**
  * @fileoverview Whole-response tests for cdc_query_dataset: the page `limit` sets on both
- * surfaces, its 1,000-row ceiling, and the empty-page diagnosis, run through the real
+ * surfaces, its 5,000-row ceiling, and the empty-page diagnosis, run through the real
  * SocrataService against a fetch fake so the over-fetch probe and the offset probe are
  * exercised end to end.
  * @module tests/mcp-server/tools/definitions/query-dataset-response
@@ -76,39 +76,54 @@ describe('cdc_query_dataset — whole response', () => {
       expect(text(result)).toContain('| 19 | Texas |');
     });
 
-    it('returns a full 1,000-row page of wide rows, the over-fetch deciding truncation', async () => {
-      const rows = Array.from({ length: 2500 }, (_, i) => surveillanceRow(i));
+    it('returns a full 5,000-row page of wide rows, the over-fetch deciding truncation', async () => {
+      const rows = Array.from({ length: 5500 }, (_, i) => surveillanceRow(i));
       http.route({ match: /\/resource\/akvg-8vrb\.json/, respond: sodaEndpoint(rows) });
 
-      const result = await runToolContract(queryDataset, { datasetId: 'akvg-8vrb', limit: 1000 });
+      const result = await runToolContract(queryDataset, { datasetId: 'akvg-8vrb', limit: 5000 });
       const sc = structured(result);
 
-      expect(new URL(http.calls[0]!.request.url).searchParams.get('$limit')).toBe('1001');
-      expect(sc.rows).toHaveLength(1000);
-      expect(sc.rowCount).toBe(1000);
-      expect(tableRows(result)).toHaveLength(1000);
-      expect(sc).toMatchObject({ truncated: true, shown: 1000, cap: 1000, nextOffset: 1000 });
-      expect(sc.notice).toContain('the requested limit of 1000 was reached');
+      expect(new URL(http.calls[0]!.request.url).searchParams.get('$limit')).toBe('5001');
+      expect(sc.rows).toHaveLength(5000);
+      expect(sc.rowCount).toBe(5000);
+      expect(tableRows(result)).toHaveLength(5000);
+      expect(sc).toMatchObject({ truncated: true, shown: 5000, cap: 5000, nextOffset: 5000 });
+      expect(sc.notice).toContain('the requested limit of 5000 was reached');
       expect(sc.notice).not.toMatch(/budget|character/);
     });
 
-    it.each([1001, 5000, 1_000_000])(
-      'clamps limit %i to 1,000 on the wire and in the echo, and names the clamp',
+    it('returns a 2,958-row county page in one request under limit 4,000 without clamping', async () => {
+      const rows = Array.from({ length: 2958 }, (_, i) => ({ id: String(i) }));
+      http.route({ match: /\/resource\/swc5-untb\.json/, respond: sodaEndpoint(rows) });
+
+      const result = await runToolContract(queryDataset, { datasetId: 'swc5-untb', limit: 4000 });
+      const sc = structured(result);
+
+      expect(http.calls).toHaveLength(1);
+      expect(new URL(http.calls[0]!.request.url).searchParams.get('$limit')).toBe('4001');
+      expect(sc.effectiveQuery).toBe('$limit=4000&$offset=0');
+      expect(sc.rows).toHaveLength(2958);
+      expect(sc.truncated).toBeUndefined();
+      expect(sc.notice).toBeUndefined();
+    });
+
+    it.each([5001, 10_000, 1_000_000])(
+      'clamps limit %i to 5,000 on the wire and in the echo, and names the clamp',
       async (limit) => {
-        const rows = Array.from({ length: 1500 }, (_, i) => ({ id: String(i) }));
+        const rows = Array.from({ length: 5500 }, (_, i) => ({ id: String(i) }));
         http.route({ match: /\/resource\/ab12-cd34\.json/, respond: sodaEndpoint(rows) });
 
         const result = await runToolContract(queryDataset, { datasetId: 'ab12-cd34', limit });
         const sc = structured(result);
 
-        expect(new URL(http.calls[0]!.request.url).searchParams.get('$limit')).toBe('1001');
-        expect(sc.effectiveQuery).toBe('$limit=1000&$offset=0');
-        expect(sc.rows).toHaveLength(1000);
-        expect(sc).toMatchObject({ truncated: true, shown: 1000, cap: 1000, nextOffset: 1000 });
+        expect(new URL(http.calls[0]!.request.url).searchParams.get('$limit')).toBe('5001');
+        expect(sc.effectiveQuery).toBe('$limit=5000&$offset=0');
+        expect(sc.rows).toHaveLength(5000);
+        expect(sc).toMatchObject({ truncated: true, shown: 5000, cap: 5000, nextOffset: 5000 });
         expect(sc.notice).toContain(
-          `limit=${limit} is above the 1,000 rows one call returns, so the page stopped at 1,000`,
+          `limit=${limit} is above the 5,000 rows one call returns, so the page stopped at 5,000`,
         );
-        expect(text(result)).toContain(`limit=${limit} is above the 1,000 rows one call returns`);
+        expect(text(result)).toContain(`limit=${limit} is above the 5,000 rows one call returns`);
       },
     );
 
@@ -189,6 +204,7 @@ describe('cdc_query_dataset — whole response', () => {
 
       const blank = await runToolContract(queryDataset, {
         datasetId: 'bi63-dtpu',
+        domain: '  ' as unknown as undefined,
         select: ' ',
         where: '   ',
         order: '\t',
@@ -293,8 +309,11 @@ describe('cdc_query_dataset — whole response', () => {
       const sc = structured(result);
 
       expect(sc.notice).toContain('No rows matched');
+      expect(sc.notice).toMatch(/case-sensitive/i);
+      expect(sc.notice).toContain("upper(state_territory)='UT'");
       expect(sc.notice).not.toMatch(/past the end/i);
       expect(text(result)).toContain('No rows matched');
+      expect(text(result)).toContain("upper(state_territory)='UT'");
       expect(http.calls).toHaveLength(2);
     });
 

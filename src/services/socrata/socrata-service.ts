@@ -55,6 +55,18 @@ const TAG_VOCABULARY_LIMIT = 10_000;
 const ROW_COUNT_TIMEOUT_MS = 5_000;
 
 /**
+ * Socrata's `cachedContents.top` holds at most 20 items per column. A column with fewer than 20
+ * items was not truncated at that cache cap; one with 20 may hold more distinct values.
+ */
+const CACHED_TOP_CAP = 20;
+
+/** Maps caller-facing discovery sort names to Socrata Discovery API `order` parameters. */
+const DISCOVER_ORDER_PARAMS = new Map<string, string>([
+  ['updated', 'updatedAt'],
+  ['created', 'createdAt'],
+]);
+
+/**
  * Body schemas, one per endpoint, each naming what its reader needs. A 2xx body that fails one
  * is an upstream fault — an edge error page, a changed shape — never data: read leniently,
  * `{"message":"ok"}` passes for an empty catalog page or a non-tabular asset. Optional fields
@@ -70,6 +82,8 @@ const CatalogSearchBody = z.object({
         type: z.string().nullish(),
         columns_field_name: z.array(z.string()).nullish(),
         columns_datatype: z.array(z.string()).nullish(),
+        createdAt: z.string().nullish(),
+        updatedAt: z.string().nullish(),
         data_updated_at: z.string().nullish(),
         page_views: z.object({ page_views_total: z.number().nullish() }).nullish(),
         // Empty, not absent, on an entry built on no other dataset.
@@ -132,7 +146,13 @@ const MetadataDocumentBody = z.object({
       name: z.unknown().optional(),
       description: z.string().nullish(),
       // Read through `Number()` and kept only when finite: the cached figure is an annotation.
-      cachedContents: z.object({ count: z.unknown().optional() }).nullish(),
+      // `top` stays `unknown` so GeoJSON objects (`point`) and booleans (`checkbox`) never fail parsing.
+      cachedContents: z
+        .object({
+          count: z.unknown().optional(),
+          top: z.unknown().optional(),
+        })
+        .nullish(),
     }),
   ),
 });
@@ -188,6 +208,25 @@ function customField(customFields: unknown, section: string, field: string): str
 }
 
 /**
+ * Extract cached distinct values for a `text` column from `cachedContents.top`.
+ * Preserves exact stored strings (including `""` and surrounding whitespace) in Socrata's
+ * descending-frequency order. Returns `undefined` for non-text columns or an absent/empty list.
+ */
+function cachedTextValues(
+  dataTypeName: string,
+  rawTop: unknown,
+): { values: string[]; valuesComplete: boolean } | undefined {
+  if (dataTypeName !== 'text' || !Array.isArray(rawTop) || rawTop.length === 0) return;
+  const values: string[] = [];
+  for (const entry of rawTop) {
+    const item = ownValue(entry, 'item');
+    if (typeof item === 'string') values.push(item);
+  }
+  if (values.length === 0) return;
+  return { values, valuesComplete: rawTop.length < CACHED_TOP_CAP };
+}
+
+/**
  * A file asset's download URL with the file name and size in bytes its metadata document
  * records, each kept only when usable; undefined for every other asset type.
  */
@@ -240,12 +279,30 @@ interface OverFetch {
   sent: number;
 }
 
+/** Clauses of a SoQL query that decide whether a `column-not-in-group-bys` 400 stems from omitting `select`. */
+interface GroupedQueryClauses {
+  group?: string | undefined;
+  having?: string | undefined;
+  select?: string | undefined;
+}
+
 interface FetchOptions {
+  /**
+   * True when the request carries caller-supplied free text (`query`/`category`/`tags` on
+   * discovery; `search`/`select`/`where`/`group`/`having`/`order` on SoQL queries) that
+   * Socrata's edge filter can refuse with a generic 403.
+   */
+  hasCallerText?: boolean;
   /**
    * The data endpoint's over-fetch, so a 400 that quotes the compiled query relays the
    * caller's `$limit` rather than the probe's.
    */
   overFetch?: OverFetch;
+  /**
+   * Grouped-without-select clauses from `query()`, so `query.soql.column-not-in-group-bys` can
+   * suggest a working `select` instead of sending callers through columns one by one.
+   */
+  queryClauses?: GroupedQueryClauses;
   /** Deadline over headers and body; `REQUEST_TIMEOUT_MS` unless the request needs a shorter one. */
   timeoutMs?: number;
 }
@@ -308,6 +365,47 @@ function caretInOrderBy(position: unknown): boolean {
 }
 
 /**
+ * True when any top-level comma-separated item in a SoQL `group` clause is `count`
+ * (case-insensitively, stripping surrounding whitespace and backticks). Used to avoid an alias
+ * collision when suggesting `select="<group>, count(*) as <alias>"`. One forward pass.
+ */
+function groupHasCountColumn(group: string): boolean {
+  let depth = 0;
+  let quote: string | undefined;
+  let start = 0;
+  const isCountItem = (raw: string): boolean => {
+    const item = raw.trim();
+    const unquoted =
+      item.startsWith('`') && item.endsWith('`') && item.length >= 2
+        ? item.slice(1, -1).trim()
+        : item;
+    return unquoted.toLowerCase() === 'count';
+  };
+  for (let i = 0; i < group.length; i++) {
+    const char = group[i];
+    if (quote) {
+      if (char === quote) {
+        if (quote === "'" && group[i + 1] === "'") {
+          i++;
+        } else {
+          quote = undefined;
+        }
+      }
+    } else if (char === "'" || char === '`') {
+      quote = char;
+    } else if (char === '(') {
+      depth++;
+    } else if (char === ')') {
+      depth = Math.max(depth - 1, 0);
+    } else if (char === ',' && depth === 0) {
+      if (isCountItem(group.slice(start, i))) return true;
+      start = i + 1;
+    }
+  }
+  return isCountItem(group.slice(start));
+}
+
+/**
  * Render the SoQL parameters as `key=value` pairs carrying each clause in the exact text the
  * caller supplied, so a clause can be lifted out of the echo and fed straight back into the
  * matching tool parameter. Reading the values back off `URLSearchParams` sidesteps the trap
@@ -330,9 +428,8 @@ function socrataMessage(body: string): string | undefined {
   try {
     const parsed = JSON.parse(body) as Record<string, unknown>;
     const message = parsed.message;
-    return typeof message === 'string' && message.length > 0
-      ? message.slice(0, DETAIL_CAP)
-      : undefined;
+    const trimmed = typeof message === 'string' ? message.trim() : '';
+    return trimmed.length > 0 ? trimmed.slice(0, DETAIL_CAP) : undefined;
   } catch {
     return;
   }
@@ -430,10 +527,14 @@ export class SocrataService {
 
     const query = nonBlank(options.query);
     const category = nonBlank(options.category);
+    let hasTag = false;
     if (query) params.set('q', query);
     if (category) params.set('categories', category);
     for (const tag of options.tags ?? []) {
-      if (nonBlank(tag)) params.append('tags', tag);
+      if (nonBlank(tag)) {
+        params.append('tags', tag);
+        hasTag = true;
+      }
     }
     // One comma-joined parameter; an empty `only=` matches nothing, so no types sends none.
     if (options.assetTypes?.length) {
@@ -441,10 +542,15 @@ export class SocrataService {
     }
     params.set('limit', String(options.limit ?? 10));
     params.set('offset', String(options.offset ?? 0));
-    if (options.order) params.set('order', options.order);
+    if (options.order) {
+      params.set('order', DISCOVER_ORDER_PARAMS.get(options.order) ?? options.order);
+    }
 
     const url = `${config.catalogUrl}?${params}`;
-    const { results, resultSetSize } = await this.fetchJson(url, CatalogSearchBody, signal);
+    const hasCallerText = Boolean(query || category || hasTag);
+    const { results, resultSetSize } = await this.fetchJson(url, CatalogSearchBody, signal, {
+      hasCallerText,
+    });
 
     const datasets: CatalogDataset[] = results.map(
       ({ resource, classification, metadata, permalink }) => {
@@ -455,6 +561,8 @@ export class SocrataService {
         const parentIds = resource.parent_fxf;
         const isFile = resource.type === 'file';
         const mimeType = typeof resource.blob_mime_type === 'string' ? resource.blob_mime_type : '';
+        const createdAt = nonBlank(resource.createdAt ?? undefined);
+        const catalogUpdatedAt = nonBlank(resource.updatedAt ?? undefined);
         return {
           id: resource.id,
           name: resource.name,
@@ -470,6 +578,8 @@ export class SocrataService {
           ...(resource.columns_field_name ? { columnNames: resource.columns_field_name } : {}),
           ...(resource.columns_datatype ? { columnTypes: resource.columns_datatype } : {}),
           ...(resource.data_updated_at ? { updatedAt: resource.data_updated_at } : {}),
+          ...(catalogUpdatedAt ? { catalogUpdatedAt } : {}),
+          ...(createdAt ? { createdAt } : {}),
           ...(typeof pageViews === 'number' ? { pageViews } : {}),
         };
       },
@@ -548,16 +658,18 @@ export class SocrataService {
    * @param domain - Allowlisted CDC Socrata host. Omit to use the configured default host.
    * @param options - `liveRowCount: false` returns the cached figure and issues one request,
    *   for callers that want the column list and will discard the row total anyway.
+   *   `includeValues: true` extracts cached top values on `text` columns from the same document.
    */
   async getMetadata(
     datasetId: string,
     signal?: AbortSignal,
     domain?: SocrataDomain,
-    options?: { liveRowCount?: boolean },
+    options?: { includeValues?: boolean; liveRowCount?: boolean },
   ): Promise<DatasetMetadata> {
     const wantsLiveCount = options?.liveRowCount ?? true;
+    const wantsValues = options?.includeValues ?? false;
     const [documentResult, countResult] = await Promise.allSettled([
-      this.fetchMetadataDocument(datasetId, signal, domain),
+      this.fetchMetadataDocument(datasetId, signal, domain, wantsValues),
       wantsLiveCount
         ? this.countRows(datasetId, signal, domain)
         : Promise.resolve<number | undefined>(undefined),
@@ -577,17 +689,22 @@ export class SocrataService {
     datasetId: string,
     signal: AbortSignal | undefined,
     domain: SocrataDomain | undefined,
+    includeValues: boolean,
   ): Promise<DatasetMetadata> {
     const url = `${this.baseUrlFor(domain)}/api/views/${datasetId}.json`;
     const data = await this.fetchJson(url, MetadataDocumentBody, signal);
 
     const columns: DatasetColumn[] = data.columns.map((col) => {
       const name = publisherText(col.name);
+      const cached = includeValues
+        ? cachedTextValues(col.dataTypeName, col.cachedContents?.top)
+        : undefined;
       return {
         fieldName: col.fieldName,
         ...(name ? { name } : {}),
         dataType: col.dataTypeName,
         ...(col.description ? { description: col.description } : {}),
+        ...(cached ?? {}),
       };
     });
 
@@ -607,6 +724,9 @@ export class SocrataService {
     const updateFrequency = customField(customFields, 'Common Core', 'Update Frequency');
     const geographicCoverage = customField(customFields, 'Common Core', 'Geographic Coverage');
     const citation = customField(customFields, 'Data Quality', 'Suggested Citation');
+    const footnotes =
+      customField(customFields, 'Data Quality', 'Footnotes') ??
+      customField(customFields, 'Common Core', 'Footnotes');
     const license = publisherText(data.license?.name);
     const attribution = publisherText(data.attribution);
     // Built on the host this document came from, so the URL answers wherever the read did.
@@ -624,6 +744,7 @@ export class SocrataService {
       ...(updateFrequency ? { updateFrequency } : {}),
       ...(geographicCoverage ? { geographicCoverage } : {}),
       ...(citation ? { citation } : {}),
+      ...(footnotes ? { footnotes } : {}),
       ...(license ? { license } : {}),
       ...(attribution ? { attribution } : {}),
     };
@@ -672,17 +793,23 @@ export class SocrataService {
     const limit = options.limit ?? 100;
     const offset = options.offset ?? 0;
 
+    const search = nonBlank(options.search);
+    const select = nonBlank(options.select);
+    const where = nonBlank(options.where);
+    const group = nonBlank(options.group);
+    const having = nonBlank(options.having);
+    const order = nonBlank(options.order);
+
     const clauses = [
-      ['$q', options.search],
-      ['$select', options.select],
-      ['$where', options.where],
-      ['$group', options.group],
-      ['$having', options.having],
-      ['$order', options.order],
+      ['$q', search],
+      ['$select', select],
+      ['$where', where],
+      ['$group', group],
+      ['$having', having],
+      ['$order', order],
     ] as const;
     for (const [key, value] of clauses) {
-      const clause = nonBlank(value);
-      if (clause) params.set(key, clause);
+      if (value) params.set(key, value);
     }
     params.set('$limit', String(limit));
     params.set('$offset', String(offset));
@@ -690,9 +817,12 @@ export class SocrataService {
     const query = decodedQueryString(params);
     params.set('$limit', String(limit + 1));
 
+    const hasCallerText = Boolean(search || select || where || group || having || order);
     const url = `${this.baseUrlFor(options.domain)}/resource/${options.datasetId}.json?${params}`;
     const fetched = await this.fetchJson(url, RowsBody, signal, {
+      hasCallerText,
       overFetch: { offset, requested: limit, sent: limit + 1 },
+      queryClauses: { select, group, having },
     });
 
     const hasMore = fetched.length > limit;
@@ -701,7 +831,12 @@ export class SocrataService {
     return { rows, rowCount: rows.length, query, hasMore };
   }
 
-  private throwBadRequest(body: string, url: string, overFetch?: OverFetch): never {
+  private throwBadRequest(
+    body: string,
+    url: string,
+    overFetch?: OverFetch,
+    queryClauses?: GroupedQueryClauses,
+  ): never {
     let parsed: Record<string, unknown> | undefined;
     try {
       parsed = JSON.parse(body) as Record<string, unknown>;
@@ -742,6 +877,30 @@ export class SocrataService {
         throw validationError(
           `Column "${col}" in the order clause is neither grouped nor aggregated, so it cannot order grouped rows. Order by the grouped columns or by aggregate aliases from select instead.`,
           { reason: 'invalid_query', column: col, url },
+        );
+      }
+      /**
+       * When a grouped query omits `select` (or passes `*`), Socrata expands it to every column
+       * and rejects the first ungrouped one. Advising `Add group="..."` sends callers through
+       * every column one by one instead of naming the missing `select`.
+       */
+      const noSelect = !queryClauses?.select || queryClauses.select.trim() === '*';
+      if (noSelect && queryClauses?.group) {
+        const trimmedGroup = queryClauses.group.trim();
+        const alias = groupHasCountColumn(trimmedGroup) ? 'row_count' : 'count';
+        const suggestedSelect = `${trimmedGroup}, count(*) as ${alias}`;
+        throw validationError(
+          `Grouped queries require an explicit select clause — without one Socrata selects every column and rejects the first ungrouped column ("${col}"). Pass select="${suggestedSelect}" (or use another aggregate in select).`,
+          { reason: 'invalid_query', column: col, url },
+          { literals: [suggestedSelect] },
+        );
+      }
+      if (noSelect && queryClauses?.having) {
+        const suggestedSelect = 'count(*) as count';
+        throw validationError(
+          `Grouped queries with having require an explicit select clause — without one Socrata selects every column and rejects the first ungrouped column ("${col}"). Pass select="${suggestedSelect}", or to count per value add group and list the same columns in select.`,
+          { reason: 'invalid_query', column: col, url },
+          { literals: [suggestedSelect] },
         );
       }
       // The column is the value to send as `group`, so `content[]` renders it as copyable code.
@@ -790,7 +949,7 @@ export class SocrataService {
     url: string,
     schema: z.ZodType<T>,
     signal: AbortSignal | undefined,
-    { overFetch, timeoutMs = REQUEST_TIMEOUT_MS }: FetchOptions = {},
+    { hasCallerText, overFetch, queryClauses, timeoutMs = REQUEST_TIMEOUT_MS }: FetchOptions = {},
   ): Promise<T> {
     await this.throttle();
     const config = getServerConfig();
@@ -878,10 +1037,19 @@ export class SocrataService {
         );
       }
       if (response.status === 400) {
-        this.throwBadRequest(body, url, overFetch);
+        this.throwBadRequest(body, url, overFetch, queryClauses);
       }
       if (response.status === 403) {
         const detail = socrataMessage(body);
+        if (hasCallerText && !detail) {
+          const catalog = url.startsWith(config.catalogUrl);
+          throw validationError(
+            catalog
+              ? 'Socrata refused the wording of this catalog search (403) rather than denying access. Remove tautologies (conditions that are always true or false), markup, or file paths from the query or filter and try again.'
+              : 'Socrata refused the wording of this query (403) rather than denying access to the dataset. Remove tautologies (conditions that are always true or false), markup, or file paths from the clause or search and try again.',
+            { reason: 'invalid_query', url },
+          );
+        }
         throw forbidden(
           `Socrata denied access to this resource (403)${detail ? `: ${detail}` : ''}. This is an access decision, not an outage — the same request will keep failing.`,
           { reason: 'access_denied', url },

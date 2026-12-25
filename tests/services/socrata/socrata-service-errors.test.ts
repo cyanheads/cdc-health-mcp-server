@@ -281,6 +281,146 @@ describe('SocrataService — error handling', () => {
       });
     });
 
+    describe('column-not-in-group-bys — grouped query without select (#105)', () => {
+      const groupedNoSelectError = (column = 'vaccine', clause = 'GROUP BY `geography`') =>
+        JSON.stringify({
+          message: `Query coordinator error: query.soql.column-not-in-group-bys; Column '${column}' is not in group by; position: Map(row -> 1, column -> 202, line -> "SELECT \`vaccine\`, \`geography\` |> SELECT \`vaccine\`, \`geography\` ${clause} LIMIT 101 OFFSET 0")`,
+          errorCode: 'query.soql.column-not-in-group-bys',
+          data: {
+            column,
+            dataset: 'golf.38804',
+            position: {
+              row: 1,
+              column: 202,
+              line: `SELECT \`vaccine\`, \`geography\` |> SELECT \`vaccine\`, \`geography\` ${clause} LIMIT 101 OFFSET 0\n${' '.repeat(201)}^`,
+            },
+          },
+        });
+
+      it.each([
+        ['omitted select', undefined],
+        ['whitespace-only select', '   '],
+        ['select "*"', '*'],
+        ['select " * "', ' * '],
+      ])(
+        'asks for select with the grouped column when %s and group is set',
+        async (_label, select) => {
+          mockFetchText(groupedNoSelectError(), 400);
+          const err = (await service
+            .query({ datasetId: 'ijqb-a7ye', select, group: 'geography' })
+            .catch((e) => e)) as McpError;
+
+          expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+          expect(err.data).toMatchObject({ reason: 'invalid_query', column: 'vaccine' });
+          expect(err.message).toContain('select="geography, count(*) as count"');
+          expect(err.message).not.toContain('Add group="vaccine"');
+          expect(err.literals).toEqual(['geography, count(*) as count']);
+        },
+      );
+
+      it('trims surrounding whitespace and preserves expressions in the suggested select', async () => {
+        mockFetchText(groupedNoSelectError('dose', 'GROUP BY upper(`geography`), `vaccine`'), 400);
+        const err = (await service
+          .query({ datasetId: 'ijqb-a7ye', group: '  upper(geography), vaccine  ' })
+          .catch((e) => e)) as McpError;
+
+        expect(err.message).toContain('select="upper(geography), vaccine, count(*) as count"');
+        expect(err.literals).toEqual(['upper(geography), vaccine, count(*) as count']);
+      });
+
+      it.each([
+        ['count', 'count, count(*) as row_count'],
+        ['COUNT', 'COUNT, count(*) as row_count'],
+        ['`count`', '`count`, count(*) as row_count'],
+        ['geography, count', 'geography, count, count(*) as row_count'],
+        ['geography, `COUNT`', 'geography, `COUNT`, count(*) as row_count'],
+      ])(
+        'uses row_count instead of count when group (%s) already names count',
+        async (group, expectedSelect) => {
+          mockFetchText(groupedNoSelectError(), 400);
+          const err = (await service
+            .query({ datasetId: 'ijqb-a7ye', group })
+            .catch((e) => e)) as McpError;
+
+          expect(err.message).toContain(`select="${expectedSelect}"`);
+          expect(err.literals).toEqual([expectedSelect]);
+        },
+      );
+
+      it.each([
+        "case(x='a,count', 'y', true, 'z')",
+        "case(x='a''b,count', 'y', true, 'z')",
+        'upper(count)',
+        'count_total',
+      ])(
+        'keeps alias count when group (%s) does not have a bare top-level count item',
+        async (group) => {
+          mockFetchText(groupedNoSelectError(), 400);
+          const err = (await service
+            .query({ datasetId: 'ijqb-a7ye', group })
+            .catch((e) => e)) as McpError;
+
+          expect(err.message).toContain(`select="${group}, count(*) as count"`);
+          expect(err.literals).toEqual([`${group}, count(*) as count`]);
+        },
+      );
+
+      it('suggests select="count(*) as count" and mentions adding group when only having is set', async () => {
+        mockFetchText(groupedNoSelectError('vaccine', 'HAVING count(*) > 1'), 400);
+        const err = (await service
+          .query({ datasetId: 'ijqb-a7ye', having: 'count(*)>1' })
+          .catch((e) => e)) as McpError;
+
+        expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(err.data).toMatchObject({ reason: 'invalid_query', column: 'vaccine' });
+        expect(err.message).toContain('select="count(*) as count"');
+        expect(err.message).toMatch(/add group/i);
+        expect(err.message).not.toContain('Add group="vaccine"');
+        expect(err.literals).toEqual(['count(*) as count']);
+      });
+
+      it('uses the group suggestion when both group and having are set without select', async () => {
+        mockFetchText(groupedNoSelectError(), 400);
+        const err = (await service
+          .query({ datasetId: 'ijqb-a7ye', group: 'geography', having: 'count(*)>1' })
+          .catch((e) => e)) as McpError;
+
+        expect(err.message).toContain('select="geography, count(*) as count"');
+        expect(err.literals).toEqual(['geography, count(*) as count']);
+      });
+
+      it('keeps caretInOrderBy precedence when an ungrouped column is in ORDER BY even without select', async () => {
+        const line =
+          'SELECT `geography` GROUP BY `geography` ORDER BY `vaccine` ASC NULL LAST LIMIT 5 OFFSET 0';
+        mockFetchText(
+          JSON.stringify({
+            errorCode: 'query.soql.column-not-in-group-bys',
+            data: {
+              column: 'vaccine',
+              position: { row: 1, column: line.indexOf('`vaccine`') + 1, line },
+            },
+            message: 'Column is not in group by',
+          }),
+          400,
+        );
+        const err = (await service
+          .query({ datasetId: 'ijqb-a7ye', group: 'geography', order: 'vaccine' })
+          .catch((e) => e)) as McpError;
+
+        expect(err.message).toContain('in the order clause is neither grouped nor aggregated');
+      });
+
+      it('checks group for count collisions in time linear in the length of group', async () => {
+        await expectLinearCostAsync(
+          (n) => `${'(('.repeat(n / 8)}${",'',".repeat(n / 8)}`,
+          (group) => {
+            mockFetchText(groupedNoSelectError(), 400);
+            return service.query({ datasetId: 'ijqb-a7ye', group }).catch(() => undefined);
+          },
+        );
+      });
+    });
+
     describe('relayed messages quote the caller limit, not the over-fetch probe', () => {
       /** The parse error Socrata returns for `where: "count(*) bogus"`, quoting its wire query. */
       const parseError = (query: string, character: number) =>
@@ -437,6 +577,120 @@ describe('SocrataService — error handling', () => {
       expect(err.data).toMatchObject({ reason: 'access_denied' });
       expect((err.data as Record<string, unknown>).retryable).toBeUndefined();
       expect(err.message).toContain('no row or column access to non-tabular tables');
+    });
+
+    describe('403 over query wording vs dataset refusal (#104)', () => {
+      const HTML_403 =
+        '<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body>\r\n<center><h1>403 Forbidden</h1></center>\r\n</body>\r\n</html>\r\n';
+      const NONTABULAR_403 = JSON.stringify({
+        error: true,
+        message: 'no row or column access to non-tabular tables',
+      });
+
+      it.each([
+        ['HTML 403', HTML_403],
+        ['plain-text 403', '403 Forbidden'],
+        ['empty 403', ''],
+        ['JSON 403 without message', JSON.stringify({ error: true })],
+        ['JSON 403 with whitespace-only message', JSON.stringify({ error: true, message: '   ' })],
+      ])(
+        'classifies %s on query() with caller text as invalid_query rather than access_denied',
+        async (_label, body) => {
+          mockFetchText(body, 403);
+          const err = (await service
+            .query({ datasetId: 'ijqb-a7ye', where: "geography='Utah' AND 1=1" })
+            .catch((e) => e)) as McpError;
+
+          expect(err).toBeInstanceOf(McpError);
+          expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+          expect(err.data).toMatchObject({ reason: 'invalid_query' });
+          expect(err.message).toMatch(/refused the wording/i);
+          expect(err.message).toMatch(/tautolog/i);
+          expect(err.message).toMatch(/markup/i);
+          expect(err.message).toMatch(/file paths/i);
+        },
+      );
+
+      it.each([
+        ['search', { search: '<script>' }],
+        ['select', { select: 'geography' }],
+        ['where', { where: "geography='Utah' AND 1=1" }],
+        ['group', { group: 'geography' }],
+        ['having', { having: 'count(*)>1' }],
+        ['order', { order: 'geography' }],
+      ])('treats non-blank %s on query() as caller text on HTML 403', async (_clause, extra) => {
+        mockFetchText(HTML_403, 403);
+        const err = (await service
+          .query({ datasetId: 'ijqb-a7ye', ...extra })
+          .catch((e) => e)) as McpError;
+
+        expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(err.data).toMatchObject({ reason: 'invalid_query' });
+      });
+
+      it.each([
+        ['query', { query: '<script>' }],
+        ['category', { category: '<script>' }],
+        ['tags', { tags: ['<script>'] }],
+      ])(
+        'treats non-blank %s on discover() as caller text on HTML 403',
+        async (_field, options) => {
+          mockFetchText(HTML_403, 403);
+          const err = (await service.discover(options).catch((e) => e)) as McpError;
+
+          expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+          expect(err.data).toMatchObject({ reason: 'invalid_query' });
+          expect(err.message).toMatch(/refused the wording/i);
+          expect(err.message).not.toMatch(/to the dataset/i);
+        },
+      );
+
+      it('keeps JSON 403 carrying a Socrata message as access_denied even when caller text was sent', async () => {
+        mockFetchText(NONTABULAR_403, 403);
+        const err = (await service
+          .query({ datasetId: 'cnd2-a6zw', where: "geography='Utah'" })
+          .catch((e) => e)) as McpError;
+
+        expect(err.code).toBe(JsonRpcErrorCode.Forbidden);
+        expect(err.data).toMatchObject({ reason: 'access_denied' });
+        expect(err.message).toContain('no row or column access to non-tabular tables');
+      });
+
+      it('keeps JSON 403 on discover() with caller text as access_denied when Socrata message is present', async () => {
+        mockFetchText(JSON.stringify({ error: true, message: 'Forbidden catalog access' }), 403);
+        const err = (await service.discover({ query: 'flu' }).catch((e) => e)) as McpError;
+
+        expect(err.code).toBe(JsonRpcErrorCode.Forbidden);
+        expect(err.data).toMatchObject({ reason: 'access_denied' });
+        expect(err.message).toContain('Forbidden catalog access');
+      });
+
+      it.each([
+        ['query() with no text clauses', () => service.query({ datasetId: 'ab12-cd34', limit: 5 })],
+        [
+          'query() with whitespace-only clauses',
+          () => service.query({ datasetId: 'ab12-cd34', where: '  ', search: '\t' }),
+        ],
+        [
+          'discover() with only closed enums',
+          () => service.discover({ assetTypes: ['dataset'], order: 'updated', limit: 10 }),
+        ],
+        [
+          'discover() with whitespace-only query/category/tags',
+          () => service.discover({ query: ' ', category: ' ', tags: ['', '  '] }),
+        ],
+        ['getMetadata()', () => service.getMetadata('ab12-cd34')],
+        ['listCategories()', () => service.listCategories()],
+        ['listTags()', () => service.listTags()],
+      ])('keeps HTML 403 as access_denied on %s', async (_label, call) => {
+        vi.spyOn(globalThis, 'fetch').mockImplementation(
+          async () => new Response(HTML_403, { status: 403 }),
+        );
+        const err = (await call().catch((e) => e)) as McpError;
+
+        expect(err.code).toBe(JsonRpcErrorCode.Forbidden);
+        expect(err.data).toMatchObject({ reason: 'access_denied' });
+      });
     });
 
     it('names the catalog endpoint, not a dataset ID, on a 404 from the catalog', async () => {

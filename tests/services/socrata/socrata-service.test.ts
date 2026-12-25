@@ -234,6 +234,53 @@ describe('SocrataService', () => {
       expect(url).not.toContain('order=');
     });
 
+    it.each([
+      ['updated', 'updatedAt'],
+      ['created', 'createdAt'],
+    ])('maps order %j to upstream Discovery API order=%s', async (order, upstream) => {
+      const spy = mockFetch({ results: [], resultSetSize: 0 });
+      await service.discover({ order });
+
+      expect(new URL(firstUrl(spy)).searchParams.get('order')).toBe(upstream);
+    });
+
+    it('extracts createdAt and catalogUpdatedAt while keeping updatedAt on data_updated_at', async () => {
+      mockFetch({
+        results: [
+          {
+            resource: {
+              id: 'pvk6-8bzd',
+              name: 'Divergent Timestamps',
+              createdAt: '2024-03-01T12:00:00.000Z',
+              updatedAt: '2026-12-22T19:59:27.000Z',
+              data_updated_at: '2026-11-20T15:00:00.000Z',
+            },
+          },
+          {
+            resource: {
+              id: 'ab12-cd34',
+              name: 'Missing Timestamps',
+              createdAt: null,
+              updatedAt: '   ',
+              data_updated_at: null,
+            },
+          },
+        ],
+        resultSetSize: 2,
+      });
+      const result = await service.discover({});
+
+      expect(result.datasets[0]).toMatchObject({
+        id: 'pvk6-8bzd',
+        createdAt: '2024-03-01T12:00:00.000Z',
+        catalogUpdatedAt: '2026-12-22T19:59:27.000Z',
+        updatedAt: '2026-11-20T15:00:00.000Z',
+      });
+      expect(result.datasets[1]).not.toHaveProperty('createdAt');
+      expect(result.datasets[1]).not.toHaveProperty('catalogUpdatedAt');
+      expect(result.datasets[1]).not.toHaveProperty('updatedAt');
+    });
+
     it('sends a whitespace-only query or category exactly as it sends an omitted one', async () => {
       /**
        * `q=%20%20` matches nothing upstream, while an omitted `q` browses the whole catalog,
@@ -1024,9 +1071,242 @@ describe('SocrataService', () => {
       it('reads no section the document carries only under a "__proto__" key', async () => {
         /** A body schema that copied `custom_fields` into a fresh object would make it the prototype. */
         const { metadata } = read(
-          '{"name":"Proto","columns":[],"attribution":"NCHS","metadata":{"custom_fields":{"__proto__":{"Common Core":{"Update Frequency":"R/P1W"}}}}}',
+          '{"name":"Proto","columns":[],"attribution":"NCHS","metadata":{"custom_fields":{"__proto__":{"Common Core":{"Update Frequency":"R/P1W","Footnotes":"Injected"}}}}}',
         );
-        expect(provenanceOf(await metadata)).toEqual({ attribution: 'NCHS' });
+        const result = await metadata;
+        expect(provenanceOf(result)).toEqual({ attribution: 'NCHS' });
+        expect(result).not.toHaveProperty('footnotes');
+      });
+
+      describe('footnotes', () => {
+        it('reads Data Quality.Footnotes and preserves internal line breaks without extra requests', async () => {
+          const { spy, metadata } = read({
+            name: 'Vaccination Coverage',
+            columns: [{ fieldName: 'foot_notes', dataTypeName: 'text' }],
+            metadata: {
+              custom_fields: {
+                'Data Quality': {
+                  Footnotes: '  * Survey estimate.\n† Excludes territories.  ',
+                },
+              },
+            },
+          });
+          const result = await metadata;
+          expect(result.footnotes).toBe('* Survey estimate.\n† Excludes territories.');
+          expect(spy).toHaveBeenCalledTimes(1);
+        });
+
+        it('falls back to Common Core.Footnotes when Data Quality.Footnotes is absent or blank', async () => {
+          const { metadata } = read({
+            name: 'Common Core Footnotes',
+            columns: [{ fieldName: 'state', dataTypeName: 'text' }],
+            metadata: {
+              custom_fields: {
+                'Data Quality': { Footnotes: '   ' },
+                'Common Core': { Footnotes: '* Marshall Islands excluded.' },
+              },
+            },
+          });
+          expect((await metadata).footnotes).toBe('* Marshall Islands excluded.');
+        });
+
+        it('prefers Data Quality.Footnotes over Common Core.Footnotes when both are present (g57i-yx3r)', async () => {
+          const dq =
+            '*Estimates are based on data released by CMS on September 18, 2022. Overall includes Unknown.';
+          const cc = 'Overall includes Unknown.';
+          const { metadata } = read({
+            name: 'Dual Footnotes',
+            columns: [{ fieldName: 'state', dataTypeName: 'text' }],
+            metadata: {
+              custom_fields: {
+                'Data Quality': { Footnotes: `${dq} ` },
+                'Common Core': { Footnotes: `${cc} ` },
+              },
+            },
+          });
+          expect((await metadata).footnotes).toBe(dq);
+        });
+
+        it('returns URL-only footnotes verbatim (kusj-ex57) and omits blank/missing footnotes', async () => {
+          const url =
+            'https://data.cdc.gov/dataset/DQS-Health-United-States-Dataset-Footnote-Lookup/9xt5-u42s';
+          const { metadata: withUrl } = read({
+            name: 'URL Footnote',
+            columns: [{ fieldName: 'x', dataTypeName: 'text' }],
+            metadata: { custom_fields: { 'Data Quality': { Footnotes: url } } },
+          });
+          expect((await withUrl).footnotes).toBe(url);
+
+          const { metadata: empty } = read({
+            name: 'No Footnotes',
+            columns: [{ fieldName: 'x', dataTypeName: 'text' }],
+            metadata: { custom_fields: { 'Data Quality': { Footnotes: ' \n\t ' } } },
+          });
+          expect(await empty).not.toHaveProperty('footnotes');
+        });
+      });
+    });
+
+    describe('cached column values (includeValues)', () => {
+      const topOf = (items: unknown[]) =>
+        items.map((item, idx) => ({ item, count: String(100 - idx) }));
+
+      const docWithTop = {
+        name: 'Mixed Types',
+        columns: [
+          {
+            fieldName: 'geography_type',
+            dataTypeName: 'text',
+            cachedContents: { count: '8753', top: topOf(['States', 'National']) },
+          },
+          {
+            fieldName: 'dose',
+            dataTypeName: 'text',
+            cachedContents: { count: '8753', top: topOf(['', '≥2 Doses', '1 Dose']) },
+          },
+          {
+            fieldName: 'nineteen',
+            dataTypeName: 'text',
+            cachedContents: {
+              count: '500',
+              top: topOf(Array.from({ length: 19 }, (_, i) => `v${i}`)),
+            },
+          },
+          {
+            fieldName: 'survey_type',
+            dataTypeName: 'text',
+            cachedContents: {
+              count: '8753',
+              top: topOf([
+                'Census',
+                'Census ',
+                'Convenient ',
+                ...Array.from({ length: 17 }, (_, i) => `type_${i}`),
+              ]),
+            },
+          },
+          {
+            fieldName: 'unnamed_column',
+            dataTypeName: 'text',
+            cachedContents: { non_null: '0', cardinality: '0' },
+          },
+          {
+            fieldName: 'empty_top',
+            dataTypeName: 'text',
+            cachedContents: { top: [] },
+          },
+          {
+            fieldName: 'no_cache',
+            dataTypeName: 'text',
+          },
+          {
+            fieldName: 'year',
+            dataTypeName: 'number',
+            cachedContents: { count: '8753', top: topOf(['2020', '2021']) },
+          },
+          {
+            fieldName: 'in_stock',
+            dataTypeName: 'checkbox',
+            cachedContents: { count: '100', top: topOf([true, false]) },
+          },
+          {
+            fieldName: 'geolocation',
+            dataTypeName: 'point',
+            cachedContents: {
+              count: '100',
+              top: topOf([{ type: 'Point', coordinates: [-122.33, 47.6] }]),
+            },
+          },
+        ],
+      };
+
+      it('omits values and valuesComplete by default and parses non-string top entries safely', async () => {
+        const spy = mockFetchRoutes([
+          { match: '/api/views/', respond: () => jsonResponse(docWithTop) },
+        ]);
+        const result = await service.getMetadata('ijqb-a7ye', undefined, undefined, {
+          liveRowCount: false,
+        });
+
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(result.columns).toHaveLength(docWithTop.columns.length);
+        for (const col of result.columns) {
+          expect(col).not.toHaveProperty('values');
+          expect(col).not.toHaveProperty('valuesComplete');
+        }
+      });
+
+      it('extracts text-only values and valuesComplete when includeValues is true without extra requests', async () => {
+        const spy = mockFetchRoutes([
+          { match: '/api/views/', respond: () => jsonResponse(docWithTop) },
+        ]);
+        const result = await service.getMetadata('ijqb-a7ye', undefined, undefined, {
+          liveRowCount: false,
+          includeValues: true,
+        });
+
+        expect(spy).toHaveBeenCalledTimes(1);
+        const byName = new Map(result.columns.map((c) => [c.fieldName, c]));
+        expect(byName.get('geography_type')).toMatchObject({
+          values: ['States', 'National'],
+          valuesComplete: true,
+        });
+        expect(byName.get('dose')).toMatchObject({
+          values: ['', '≥2 Doses', '1 Dose'],
+          valuesComplete: true,
+        });
+        expect(byName.get('nineteen')?.valuesComplete).toBe(true);
+        expect(byName.get('survey_type')?.values?.slice(0, 3)).toEqual([
+          'Census',
+          'Census ',
+          'Convenient ',
+        ]);
+        expect(byName.get('survey_type')?.values).toHaveLength(20);
+        expect(byName.get('survey_type')?.valuesComplete).toBe(false);
+
+        for (const omitted of [
+          'unnamed_column',
+          'empty_top',
+          'no_cache',
+          'year',
+          'in_stock',
+          'geolocation',
+        ]) {
+          expect(byName.get(omitted), omitted).not.toHaveProperty('values');
+          expect(byName.get(omitted), omitted).not.toHaveProperty('valuesComplete');
+        }
+      });
+
+      it('omits values and valuesComplete when top contains only non-string entries or is not an array', async () => {
+        mockFetchRoutes([
+          {
+            match: '/api/views/',
+            respond: () =>
+              jsonResponse({
+                name: 'Malformed Top',
+                columns: [
+                  {
+                    fieldName: 'weird_items',
+                    dataTypeName: 'text',
+                    cachedContents: { top: [{ item: 42 }, { item: null }, 'not-an-object'] },
+                  },
+                  {
+                    fieldName: 'non_array_top',
+                    dataTypeName: 'text',
+                    cachedContents: { top: { item: 'States' } },
+                  },
+                ],
+              }),
+          },
+        ]);
+        const result = await service.getMetadata('ab12-cd34', undefined, undefined, {
+          liveRowCount: false,
+          includeValues: true,
+        });
+        for (const col of result.columns) {
+          expect(col).not.toHaveProperty('values');
+          expect(col).not.toHaveProperty('valuesComplete');
+        }
       });
     });
 

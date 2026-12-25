@@ -5,13 +5,14 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { blankAsUndefined } from '@/mcp-server/schemas/blank-as-unset.js';
 import { getSocrataService } from '@/services/socrata/socrata-service.js';
 import {
   CDC_SOCRATA_DOMAINS,
   REQUEST_TIMEOUT_TEXT,
   type VocabularyTerm,
 } from '@/services/socrata/types.js';
-import { escapeTableCell, markdownBlockquote } from '@/utils/markdown.js';
+import { formatLiteralTableCell, markdownBlockquote } from '@/utils/markdown.js';
 import {
   isShortFilter,
   MIN_CONTAINMENT_LENGTH,
@@ -101,12 +102,9 @@ export const listCatalogVocabulary = tool('cdc_list_catalog_vocabulary', {
   ],
 
   input: z.object({
-    domain: z
-      .enum(CDC_SOCRATA_DOMAINS)
-      .default('data.cdc.gov')
-      .describe(
-        'CDC Socrata host to read the vocabulary from. "data.cdc.gov" (default) and "chronicdata.cdc.gov" front the same catalog and publish the same vocabulary, so this selects which host answers, never which values exist.',
-      ),
+    domain: blankAsUndefined(z.enum(CDC_SOCRATA_DOMAINS).default('data.cdc.gov')).describe(
+      'CDC Socrata host to read the vocabulary from. "data.cdc.gov" (default) and "chronicdata.cdc.gov" front the same catalog and publish the same vocabulary, so this selects which host answers, never which values exist.',
+    ),
     filter: z
       .string()
       .max(MAX_FILTER_LENGTH)
@@ -325,7 +323,7 @@ export const listCatalogVocabulary = tool('cdc_list_catalog_vocabulary', {
       }
       lines.push(`| ${column} | Entries |`, '|:---|---:|');
       for (const term of terms) {
-        lines.push(`| ${escapeTableCell(term.value)} | ${term.datasetCount} |`);
+        lines.push(`| ${formatLiteralTableCell(term.value)} | ${term.datasetCount} |`);
       }
       lines.push('');
     };

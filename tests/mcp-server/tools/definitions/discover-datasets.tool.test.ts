@@ -731,8 +731,17 @@ describe('cdc_discover_datasets', () => {
     it.each([
       ['dataset_id', { query: 'diabetes mortality', order: 'dataset_id' }],
       ['relevance', { category: 'Vaccinations', order: 'relevance' }],
+      ['updated', { query: 'respiratory', order: 'updated' }],
+      ['created', { category: 'Vaccinations', order: 'created', offset: 2 }],
     ])('sends an explicit %s whatever the default would be', async (order, args) => {
       expect(await sentOrder(args)).toBe(order);
+    });
+
+    it('explains catalogUpdatedAt vs updatedAt in the order field description', () => {
+      const desc = discoverDatasets.input.shape.order.description ?? '';
+      expect(desc).toContain('catalogUpdatedAt');
+      expect(desc).toContain('updatedAt');
+      expect(desc).toContain('createdAt');
     });
 
     it('leaves order unset in the parsed input, so the default is the handler’s to resolve', () => {
@@ -802,6 +811,53 @@ describe('cdc_discover_datasets', () => {
         order: 'dataset_id',
       });
       expect(noticeOf(result)).toBeUndefined();
+    });
+
+    it.each(['updated', 'created'] as const)(
+      'warns on a non-final %s page that offset paging can shift and names dataset_id',
+      async (order) => {
+        mockDiscover.mockResolvedValue(page(5, 16));
+        const result = await runToolContract(discoverDatasets, { order, limit: 5, offset: 0 });
+        const notice = noticeOf(result);
+        expect(notice).toBeDefined();
+        expect(notice).toContain('dataset_id');
+        expect(notice).toContain('16');
+        expect(contentText(result)).toContain('dataset_id');
+      },
+    );
+
+    it.each(['updated', 'created'] as const)(
+      'emits no shift warning on a final %s page',
+      async (order) => {
+        mockDiscover.mockResolvedValue(page(6, 16));
+        const result = await runToolContract(discoverDatasets, { order, limit: 10, offset: 10 });
+        expect(noticeOf(result)).toBeUndefined();
+      },
+    );
+
+    it('surfaces createdAt and catalogUpdatedAt on both surfaces with distinct labels', async () => {
+      mockDiscover.mockResolvedValue({
+        datasets: [
+          {
+            ...sampleDataset,
+            updatedAt: '2026-11-20T15:00:00.000Z',
+            catalogUpdatedAt: '2026-12-22T19:59:27.000Z',
+            createdAt: '2024-03-01T12:00:00.000Z',
+          },
+        ],
+        totalCount: 1,
+      });
+      const result = await runToolContract(discoverDatasets, { order: 'updated' });
+      const wire = discoverDatasets.output.parse(result.structuredContent);
+      expect(wire.datasets[0]).toMatchObject({
+        updatedAt: '2026-11-20T15:00:00.000Z',
+        catalogUpdatedAt: '2026-12-22T19:59:27.000Z',
+        createdAt: '2024-03-01T12:00:00.000Z',
+      });
+      const text = contentText(result);
+      expect(text).toContain('**Updated:** 2026-11-20T15:00:00.000Z');
+      expect(text).toContain('**Catalog updated:** 2026-12-22T19:59:27.000Z');
+      expect(text).toContain('**Created:** 2024-03-01T12:00:00.000Z');
     });
 
     it('flushes through the one notice writer the empty-page guidance shares', async () => {
@@ -1009,7 +1065,7 @@ describe('cdc_discover_datasets', () => {
       expect(contentText(result)).toContain('**Applied Filters:** none');
     });
 
-    it.each(['Dataset', 'datasets', 'bogus', ''])(
+    it.each(['Dataset', 'datasets', 'bogus'])(
       'rejects %j before any request, since the catalog answers an unknown type with an empty page',
       async (value) => {
         const args = { asset_types: [value] } as unknown as Record<string, unknown>;
@@ -1021,6 +1077,85 @@ describe('cdc_discover_datasets', () => {
         expect(mockDiscover).not.toHaveBeenCalled();
       },
     );
+
+    it('preserves existing transformations on domain, order, and asset_types (characterization)', async () => {
+      mockDiscover.mockResolvedValue(sampleServiceResult);
+      // Lone-string repair, stringified-array repair, and null-as-absent
+      const lone = await runToolContract(discoverDatasets, {
+        domain: 'chronicdata.cdc.gov',
+        asset_types: 'dataset',
+      } as unknown as Record<string, unknown>);
+      expect(lone.isError).toBeFalsy();
+      expect(mockDiscover).toHaveBeenLastCalledWith(
+        expect.objectContaining({ domain: 'chronicdata.cdc.gov', assetTypes: ['dataset'] }),
+        expect.anything(),
+      );
+
+      const stringified = await runToolContract(discoverDatasets, {
+        asset_types: '["dataset","filter"]',
+      } as unknown as Record<string, unknown>);
+      expect(stringified.isError).toBeFalsy();
+      expect(mockDiscover).toHaveBeenLastCalledWith(
+        expect.objectContaining({ assetTypes: ['dataset', 'filter'] }),
+        expect.anything(),
+      );
+
+      const nulled = await runToolContract(discoverDatasets, {
+        domain: null,
+        order: null,
+        asset_types: null,
+      } as unknown as Record<string, unknown>);
+      expect(nulled.isError).toBeFalsy();
+      expect(mockDiscover).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          domain: 'data.cdc.gov',
+          order: 'dataset_id',
+          assetTypes: undefined,
+        }),
+        expect.anything(),
+      );
+
+      for (const multi of ['dataset,filter', 'dataset\nfilter']) {
+        const bad = await runToolContract(discoverDatasets, {
+          asset_types: multi,
+        } as unknown as Record<string, unknown>);
+        expect(bad.isError).toBe(true);
+      }
+    });
+
+    it('treats blank domain, order, and asset_types entries as unset (#113)', async () => {
+      mockDiscover.mockResolvedValue(sampleServiceResult);
+      const blankAll = await runToolContract(discoverDatasets, {
+        domain: '',
+        order: '',
+        asset_types: [''],
+      } as unknown as Record<string, unknown>);
+      expect(blankAll.isError).toBeFalsy();
+      expect(mockDiscover).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          domain: 'data.cdc.gov',
+          order: 'dataset_id',
+          assetTypes: undefined,
+        }),
+        expect.anything(),
+      );
+
+      const blankSpaces = await runToolContract(discoverDatasets, {
+        query: 'flu',
+        domain: '   ',
+        order: ' \t ',
+        asset_types: ['dataset', '  ', ''],
+      } as unknown as Record<string, unknown>);
+      expect(blankSpaces.isError).toBeFalsy();
+      expect(mockDiscover).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          domain: 'data.cdc.gov',
+          order: 'relevance',
+          assetTypes: ['dataset'],
+        }),
+        expect.anything(),
+      );
+    });
 
     it('names the types in the empty-page notice and how to widen past them', async () => {
       mockDiscover.mockResolvedValue({ datasets: [], totalCount: 0 });

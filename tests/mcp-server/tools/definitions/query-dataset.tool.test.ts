@@ -395,6 +395,32 @@ describe('cdc_query_dataset', () => {
     expect(queryDataset.input.parse({ datasetId: 'bi63-dtpu' }).domain).toBe('data.cdc.gov');
   });
 
+  it.each(['', '   ', '\t'])(
+    'treats blank domain %j as unset (defaults to data.cdc.gov)',
+    (domain) => {
+      expect(queryDataset.input.parse({ datasetId: 'bi63-dtpu', domain }).domain).toBe(
+        'data.cdc.gov',
+      );
+    },
+  );
+
+  it('accepts null domain as unset through runToolContract', async () => {
+    mockQuery.mockResolvedValue({ rows: [], rowCount: 0, query: '$limit=100', hasMore: false });
+    const result = await runToolContract(queryDataset, {
+      datasetId: 'bi63-dtpu',
+      domain: null as unknown as undefined,
+    });
+    expect(result.isError).toBeFalsy();
+    expect(mockQuery).toHaveBeenCalledWith(
+      expect.objectContaining({ domain: 'data.cdc.gov' }),
+      expect.anything(),
+    );
+  });
+
+  it.each(['evil.com', 'DATA.CDC.GOV'])('rejects non-blank disallowed domain %j', (domain) => {
+    expect(() => queryDataset.input.parse({ datasetId: 'bi63-dtpu', domain })).toThrow();
+  });
+
   it('rejects invalid dataset ID in schema', () => {
     expect(() => queryDataset.input.parse({ datasetId: 'bad', where: 'x=1' })).toThrow();
   });
@@ -404,19 +430,19 @@ describe('cdc_query_dataset', () => {
     expect(input.limit).toBe(100);
   });
 
-  describe('limit past the 1,000-row cap', () => {
+  describe('limit past the 5,000-row cap', () => {
     const notice = (result: Awaited<ReturnType<typeof runToolContract>>) =>
       (result.structuredContent as { notice?: string }).notice;
 
-    /** The service was asked for the 1,000-row cap, whatever limit the caller sent. */
+    /** The service was asked for the 5,000-row cap, whatever limit the caller sent. */
     const expectCappedRequest = () =>
       expect(mockQuery).toHaveBeenCalledWith(
-        expect.objectContaining({ limit: 1000 }),
+        expect.objectContaining({ limit: 5000 }),
         expect.anything(),
       );
 
-    it.each([1001, 5000, 1_000_000])(
-      'clamps limit %i to 1,000 and names the cap when rows remain',
+    it.each([5001, 10_000, 1_000_000])(
+      'clamps limit %i to 5,000 and names the cap when rows remain',
       async (limit) => {
         mockQuery.mockResolvedValue({ ...sampleResult, hasMore: true });
         const result = await runToolContract(queryDataset, { datasetId: 'bi63-dtpu', limit });
@@ -425,17 +451,28 @@ describe('cdc_query_dataset', () => {
         expect(result.structuredContent).toMatchObject({
           truncated: true,
           shown: 2,
-          cap: 1000,
+          cap: 5000,
           nextOffset: 2,
         });
         expect(notice(result)).toBe(
-          `More rows exist beyond this response — limit=${limit} is above the 1,000 rows one call returns, so the page stopped at 1,000. To page on without skipping or repeating rows, call again from offset=0 with order=":id" and continue by offset from there. ":id" is the row identifier every dataset carries, and this page was read without that tie-breaker, so the rows returned so far need not be the ones that order puts first.`,
+          `More rows exist beyond this response — limit=${limit} is above the 5,000 rows one call returns, so the page stopped at 5,000. To page on without skipping or repeating rows, call again from offset=0 with order=":id" and continue by offset from there. ":id" is the row identifier every dataset carries, and this page was read without that tie-breaker, so the rows returned so far need not be the ones that order puts first.`,
         );
         expect(contentText(result)).toContain(
-          `limit=${limit} is above the 1,000 rows one call returns`,
+          `limit=${limit} is above the 5,000 rows one call returns`,
         );
       },
     );
+
+    it('passes limit 4,000 through unclamped', async () => {
+      mockQuery.mockResolvedValue(sampleResult);
+      const result = await runToolContract(queryDataset, { datasetId: 'bi63-dtpu', limit: 4000 });
+
+      expect(mockQuery).toHaveBeenCalledWith(
+        expect.objectContaining({ limit: 4000 }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).not.toHaveProperty('truncated');
+    });
 
     it('clamps a limit the framework repaired from a string ("6000")', async () => {
       mockQuery.mockResolvedValue({ ...sampleResult, hasMore: true });
@@ -445,12 +482,12 @@ describe('cdc_query_dataset', () => {
 
       expect(result.isError).toBeFalsy();
       expectCappedRequest();
-      expect(notice(result)).toContain('limit=6000 is above the 1,000 rows one call returns');
+      expect(notice(result)).toContain('limit=6000 is above the 5,000 rows one call returns');
     });
 
     it('says nothing of the cap when a clamped limit returned the whole remainder', async () => {
       mockQuery.mockResolvedValue(sampleResult);
-      const result = await runToolContract(queryDataset, { datasetId: 'bi63-dtpu', limit: 1001 });
+      const result = await runToolContract(queryDataset, { datasetId: 'bi63-dtpu', limit: 5001 });
 
       expectCappedRequest();
       expect(result.structuredContent).not.toHaveProperty('truncated');
@@ -458,28 +495,28 @@ describe('cdc_query_dataset', () => {
     });
 
     it('returns every row the service hands back for a clamped page, wide rows included', async () => {
-      const wide = Array.from({ length: 1000 }, (_, i) => ({ blob: `${i}-${'w'.repeat(600)}` }));
+      const wide = Array.from({ length: 5000 }, (_, i) => ({ blob: `${i}-${'w'.repeat(120)}` }));
       mockQuery.mockResolvedValue({
         rows: wide,
-        rowCount: 1000,
-        query: '$limit=1000&$offset=0',
+        rowCount: 5000,
+        query: '$limit=5000&$offset=0',
         hasMore: true,
       });
       const result = await runToolContract(queryDataset, { datasetId: 'bi63-dtpu', limit: 7000 });
       const sc = result.structuredContent as { rows: unknown[]; shown: number; cap: number };
 
-      expect(sc.rows).toHaveLength(1000);
-      expect(sc).toMatchObject({ shown: 1000, cap: 1000, nextOffset: 1000 });
+      expect(sc.rows).toHaveLength(5000);
+      expect(sc).toMatchObject({ shown: 5000, cap: 5000, nextOffset: 5000 });
       expect(notice(result)).toContain(
-        'limit=7000 is above the 1,000 rows one call returns, so the page stopped at 1,000.',
+        'limit=7000 is above the 5,000 rows one call returns, so the page stopped at 5,000.',
       );
     });
 
     it('formats the fieldless-row count beside the formatted cap', async () => {
       mockQuery.mockResolvedValue({
-        rows: Array.from({ length: 1000 }, () => ({})),
-        rowCount: 1000,
-        query: '$select=footnote&$limit=1000&$offset=0',
+        rows: Array.from({ length: 5000 }, () => ({})),
+        rowCount: 5000,
+        query: '$select=footnote&$limit=5000&$offset=0',
         hasMore: true,
       });
       mockGetMetadata.mockResolvedValue({
@@ -493,27 +530,27 @@ describe('cdc_query_dataset', () => {
       });
 
       expect((result.structuredContent as { notice: string }).notice).toContain(
-        'the select clause "footnote" is null on all 1,000 matched rows',
+        'the select clause "footnote" is null on all 5,000 matched rows',
       );
     });
 
     it('keeps a limit at the cap as requested, with no cap notice', async () => {
       mockQuery.mockResolvedValue({ ...sampleResult, hasMore: true });
-      const result = await runToolContract(queryDataset, { datasetId: 'bi63-dtpu', limit: 1000 });
+      const result = await runToolContract(queryDataset, { datasetId: 'bi63-dtpu', limit: 5000 });
 
       expectCappedRequest();
       expect(notice(result)).toBe(
-        'More rows exist beyond this response — the requested limit of 1000 was reached. To page on without skipping or repeating rows, call again from offset=0 with order=":id" and continue by offset from there. ":id" is the row identifier every dataset carries, and this page was read without that tie-breaker, so the rows returned so far need not be the ones that order puts first.',
+        'More rows exist beyond this response — the requested limit of 5000 was reached. To page on without skipping or repeating rows, call again from offset=0 with order=":id" and continue by offset from there. ":id" is the row identifier every dataset carries, and this page was read without that tie-breaker, so the rows returned so far need not be the ones that order puts first.',
       );
     });
 
-    it('states the 1,000-row cap and drops any character budget from the limit, cap, and notice descriptions', () => {
+    it('states the 5,000-row cap, advises select on large pages, and drops any character budget', () => {
       const { limit } = queryDataset.input.shape;
       expect(limit.description).toBe(
-        'Rows to return (default 100). One call returns at most 1,000 rows: a larger limit, up to 1,000,000, is capped at 1,000, and the response says so and gives a nextOffset when more rows remain. Up to that cap, a page comes back shorter than limit only at the end of the result set.',
+        'Rows to return (default 100). One call returns at most 5,000 rows: a larger limit, up to 1,000,000, is capped at 5,000, and the response says so and gives a nextOffset when more rows remain. Up to that cap, a page comes back shorter than limit only at the end of the result set. Pass select on a large page, since row width sets its size.',
       );
       expect(queryDataset.enrichment?.cap.description).toBe(
-        'The row limit that bounded this response: the requested limit, or 1,000 when a larger one was capped.',
+        'The row limit that bounded this response: the requested limit, or 5,000 when a larger one was capped.',
       );
       for (const description of [
         limit.description,
@@ -527,6 +564,74 @@ describe('cdc_query_dataset', () => {
     it('still rejects a non-integer limit', () => {
       /** 0 and 1,000,001 are pinned with the other input bounds in the security suite. */
       expect(() => queryDataset.input.parse({ datasetId: 'bi63-dtpu', limit: 2.5 })).toThrow();
+    });
+  });
+
+  describe('case-sensitive text comparison guidance (#112)', () => {
+    const BASE_NO_MATCH =
+      'No rows matched the query. Verify string values are spelled exactly as stored (check with a GROUP BY enumeration), confirm numeric/date filters match the column type from the schema, or broaden the WHERE clause.';
+
+    it.each([
+      ["state_territory='UT'", 0],
+      ["name='O''Brien'", 0],
+      ["year='2020' AND state='é'", 0],
+      ["state_territory='UT'", 50],
+    ])(
+      'appends case-sensitivity tip when where (%s) has a letter literal at offset %i',
+      async (where, offset) => {
+        mockQuery.mockResolvedValue({
+          rows: [],
+          rowCount: 0,
+          query: `$where=${where}&$limit=100&$offset=${offset}`,
+          hasMore: false,
+        });
+        const result = await runToolContract(queryDataset, {
+          datasetId: 'akvg-8vrb',
+          where,
+          offset,
+        });
+        const notice = (result.structuredContent as { notice: string }).notice;
+
+        expect(notice.startsWith(BASE_NO_MATCH)).toBe(true);
+        expect(notice).toMatch(/case-sensitive/i);
+        expect(notice).toContain("upper(state_territory)='UT'");
+        expect(contentText(result)).toContain("upper(state_territory)='UT'");
+        expect(mockQuery).toHaveBeenCalledWith(
+          expect.objectContaining({ where }),
+          expect.anything(),
+        );
+      },
+    );
+
+    it.each([
+      ['absent where', undefined],
+      ['numeric unquoted', 'year=2020'],
+      ['quoted digits', "year='2020'"],
+      ['quoted date', "report_date='2020-01-01'"],
+      ['empty quoted string', "dose=''"],
+      ['escaped quote without letters', "note=''''"],
+    ])('omits case-sensitivity tip when where is %s', async (_label, where) => {
+      mockQuery.mockResolvedValue({ rows: [], rowCount: 0, query: '$limit=100', hasMore: false });
+      const result = await runToolContract(queryDataset, {
+        datasetId: 'akvg-8vrb',
+        ...(where === undefined ? {} : { where }),
+      });
+
+      expect((result.structuredContent as { notice: string }).notice).toBe(BASE_NO_MATCH);
+    });
+
+    it.each([
+      ['unclosed quote with letters', (n: number) => `'${'a'.repeat(n)}`],
+      ['unclosed quote with repeated escaped quotes', (n: number) => `'${"''".repeat(n / 2)}a`],
+      ['many empty quoted literals', (n: number) => "'' ".repeat(n / 3)],
+    ])('detects quoted letters in linear time on %s', async (_label, build) => {
+      mockQuery.mockResolvedValue({ rows: [], rowCount: 0, query: '$limit=100', hasMore: false });
+      await expectLinearCostAsync(build, async (where) =>
+        queryDataset.handler(
+          queryDataset.input.parse({ datasetId: 'akvg-8vrb', where }),
+          createMockContext({ errors: queryDataset.errors }),
+        ),
+      );
     });
   });
 
@@ -907,6 +1012,40 @@ describe('cdc_query_dataset', () => {
         'the select clause "<i>qqw</i> *qqv* # injected"',
       );
       expect(html).not.toContain('<h1>');
+    });
+
+    it('distinguishes edge whitespace, empty strings, missing/null fields, and line breaks in table cells (#103)', async () => {
+      const rows = [
+        { survey_type: 'Census', dose: '', note: 'Update, Reye\nSyndrome', n: 5040 },
+        { survey_type: 'Census ', note: 'a`b|c\t\u00a0', n: 22 },
+        { survey_type: 'Other', dose: null, geo: { type: 'Point', coordinates: [-122, 47] }, n: 1 },
+      ];
+      mockQuery.mockResolvedValue({
+        rows,
+        rowCount: rows.length,
+        query: '$limit=3&$offset=0',
+        hasMore: false,
+      });
+      const result = await runToolContract(queryDataset, { datasetId: 'ijqb-a7ye', limit: 3 });
+      const text = contentText(result);
+
+      expect(text).toContain('| Census | `""` | `"Update, Reye\\nSyndrome"` | 5040 |  |');
+      expect(text).toContain('| `"Census "` |  | ``"a`b\\|c\\t\u00a0"`` | 22 |  |');
+      expect(text).toContain('| Other |  |  | 1 | {"type":"Point","coordinates":\\[-122,47\\]} |');
+
+      const html = renderMarkdown(text);
+      const cells = renderedCells(html);
+      // 3 rows × 5 columns = 15 cells, no split rows, no stray elements beyond <code>.
+      expect(cells).toHaveLength(15);
+      for (const cell of cells) expect(strayElements(cell, ['code'])).toEqual([]);
+      expect(readBack(cells[0]!)).toBe('Census');
+      expect(readBack(cells[1]!)).toBe('""');
+      expect(readBack(cells[2]!)).toBe('"Update, Reye\\nSyndrome"');
+      expect(readBack(cells[5]!)).toBe('"Census "');
+      expect(readBack(cells[6]!)).toBe(''); // missing field stays empty cell
+      expect(readBack(cells[7]!)).toBe('"a`b|c\\t\u00a0"');
+      expect(readBack(cells[11]!)).toBe(''); // null field stays empty cell
+      expect(readBack(cells[14]!)).toBe('{"type":"Point","coordinates":[-122,47]}');
     });
   });
 });

@@ -64,9 +64,13 @@ export interface CatalogDataset {
   /** Present on `href` entries, where it is the only place their external URL appears. */
   accessPoints?: AccessPoint[];
   assetType?: string;
+  /** Last catalog entry update timestamp (`resource.updatedAt`), including metadata edits; the key `order=updatedAt` sorts on. */
+  catalogUpdatedAt?: string;
   category?: string;
   columnNames?: string[];
   columnTypes?: string[];
+  /** Catalog entry creation timestamp (`resource.createdAt`); the key `order=createdAt` sorts on. */
+  createdAt?: string;
   description?: string;
   /**
    * On a `file` entry only: `https://{host}/download/{id}` on the host the search addressed,
@@ -106,6 +110,16 @@ export interface DatasetColumn {
   fieldName: string;
   /** Publisher's display label for the field, when recorded. */
   name?: string;
+  /**
+   * Distinct stored values from Socrata's `cachedContents.top`, most frequent first (up to 20).
+   * Populated only on text columns when requested via `includeValues: true`.
+   */
+  values?: string[];
+  /**
+   * True when `cachedContents.top` held fewer than 20 items (not truncated at Socrata's cache cap).
+   * Present only alongside `values`.
+   */
+  valuesComplete?: boolean;
 }
 
 /**
@@ -119,8 +133,8 @@ export type RowCountSource = 'cached' | 'live';
 /**
  * Full dataset metadata from the Metadata API. Optional fields reflect upstream sparsity.
  *
- * `attribution`, `citation`, `geographicCoverage`, `license`, `temporalCoverage`, and
- * `updateFrequency` are publisher-written text from the metadata document, relayed with
+ * `attribution`, `citation`, `footnotes`, `geographicCoverage`, `license`, `temporalCoverage`,
+ * and `updateFrequency` are publisher-written text from the metadata document, relayed with
  * surrounding whitespace trimmed and never parsed: a value may be an ISO 8601 interval or
  * duration (`2015-01-01/2026-05-31`, `R/P1M`) or words (`2019/present`, `irregular`). Absent
  * when the publisher recorded none, or only whitespace.
@@ -135,6 +149,8 @@ export interface DatasetMetadata {
   description?: string;
   /** Present exactly when the document's `assetType` is `file`. */
   file?: DatasetFile;
+  /** `custom_fields["Data Quality"]["Footnotes"]`, falling back to `custom_fields["Common Core"]["Footnotes"]`. */
+  footnotes?: string;
   /** `custom_fields["Common Core"]["Geographic Coverage"]`. */
   geographicCoverage?: string;
   /** The document's `license.name`. */

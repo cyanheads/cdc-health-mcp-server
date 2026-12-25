@@ -5,6 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { blankAsUndefined } from '@/mcp-server/schemas/blank-as-unset.js';
 import { datasetIdSchema } from '@/mcp-server/schemas/dataset-id.js';
 import { getSocrataService } from '@/services/socrata/socrata-service.js';
 import {
@@ -15,6 +16,8 @@ import {
 import {
   escapeMarkdownText,
   escapeTableCell,
+  formatMultilineTableCell,
+  formatTableValueCodeSpan,
   markdownBlockquote,
   markdownCodeSpan,
   markdownTableCodeSpan,
@@ -37,7 +40,7 @@ import {
 const DEFAULT_COLUMN_LIMIT = 100;
 
 export const getDatasetSchema = tool('cdc_get_dataset_schema', {
-  description: `Get a CDC dataset's SoQL fields, display labels, types, descriptions, row count and last update. Filters identify their parent dataset. Publisher metadata includes coverage, update frequency, citation, license and attribution when available. A chart or map's error names its parent dataset. A file's error supplies its download URL and any recorded name and size. The first 100 columns are returned by default. Continue with column_offset. For a dataset description beyond ${DATASET_DESCRIPTION_CAP_TEXT} characters, pass full_description: true. Get dataset IDs from cdc_discover_datasets.`,
+  description: `Get a CDC dataset's SoQL fields, display labels, types, descriptions, row count and last update. Filters identify their parent dataset. Publisher metadata includes coverage, update frequency, citation, footnotes, license and attribution when available. Pass include_values: true to include cached top values on text columns. A chart or map's error names its parent dataset. A file's error supplies its download URL and any recorded name and size. The first 100 columns are returned by default. Continue with column_offset. For a dataset description beyond ${DATASET_DESCRIPTION_CAP_TEXT} characters, pass full_description: true. Get dataset IDs from cdc_discover_datasets.`,
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -86,12 +89,9 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
   ],
 
   input: z.object({
-    domain: z
-      .enum(CDC_SOCRATA_DOMAINS)
-      .default('data.cdc.gov')
-      .describe(
-        'CDC Socrata host to fetch the dataset from. "data.cdc.gov" (default) and "chronicdata.cdc.gov" front the same catalog, so a four-by-four ID resolves on either and the default works whichever host the dataset was found on.',
-      ),
+    domain: blankAsUndefined(z.enum(CDC_SOCRATA_DOMAINS).default('data.cdc.gov')).describe(
+      'CDC Socrata host to fetch the dataset from. "data.cdc.gov" (default) and "chronicdata.cdc.gov" front the same catalog, so a four-by-four ID resolves on either and the default works whichever host the dataset was found on.',
+    ),
     datasetId: datasetIdSchema('cdc_get_dataset_schema').describe(
       'Four-by-four dataset identifier (e.g., "bi63-dtpu"). Obtain from cdc_discover_datasets.',
     ),
@@ -117,6 +117,12 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
       .default(false)
       .describe(
         `Return the dataset description whole (default false). By default a description longer than ${DATASET_DESCRIPTION_CAP_TEXT} characters is cut there, and the response sets descriptionTruncated and descriptionLength. Column descriptions are never shortened either way.`,
+      ),
+    include_values: z
+      .boolean()
+      .default(false)
+      .describe(
+        "Include Socrata's cached top values (up to 20, most frequent first) on text columns (default false). Values come from Socrata's column cache, which can lag live rows; when valuesComplete is false or values are absent, run a GROUP BY query via cdc_query_dataset.",
       ),
   }),
 
@@ -185,6 +191,12 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
       .describe(
         'How the publisher asks the dataset to be cited — publisher-written text in no fixed format, placeholders such as "[Last accessed date]" included. Absent when the publisher recorded none.',
       ),
+    footnotes: z
+      .string()
+      .optional()
+      .describe(
+        'Dataset footnotes explaining symbols or caveats in data rows — publisher-written text in no fixed format, sometimes a URL to a footnote lookup dataset. Absent when the publisher recorded none.',
+      ),
     license: z
       .string()
       .optional()
@@ -205,6 +217,18 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
             name: z.string().optional().describe('Display label supplied by the publisher.'),
             dataType: z.string().describe('Column data type (text, number, calendar_date, etc.).'),
             description: z.string().optional().describe('Column description when provided.'),
+            values: z
+              .array(z.string())
+              .optional()
+              .describe(
+                "Distinct stored values from Socrata's column cache, most frequent first (up to 20). Present only on text columns when include_values is true and cached values exist; cache can lag live rows.",
+              ),
+            valuesComplete: z
+              .boolean()
+              .optional()
+              .describe(
+                "True when Socrata's cache returned fewer than 20 values (not truncated at the 20-value cap; complete for the cached snapshot, though newer rows may add values). False at 20 values — query distinct values with GROUP BY in cdc_query_dataset. Present only with values.",
+              ),
           })
           .describe('A single column in the dataset schema.'),
       )
@@ -250,7 +274,9 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
     const service = getSocrataService();
     let metadata: DatasetMetadata;
     try {
-      metadata = await service.getMetadata(input.datasetId, ctx.signal, input.domain);
+      metadata = await service.getMetadata(input.datasetId, ctx.signal, input.domain, {
+        includeValues: input.include_values,
+      });
     } catch (err) {
       if (err instanceof McpError && typeof err.data?.reason === 'string') {
         const reason = err.data.reason as Parameters<typeof ctx.fail>[0];
@@ -359,22 +385,30 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
     for (const [label, value] of publisherFields) {
       if (value) lines.push(`**${label}:** ${escapeMarkdownText(value)}`);
     }
+    if (result.footnotes) {
+      lines.push('', '**Footnotes**', '', markdownBlockquote(result.footnotes));
+    }
     const hasNames = result.columns.some((column) => column.name !== undefined);
+    const hasValues = result.columns.some((column) => column.values !== undefined);
     const nameHeader = hasNames ? ' Display name |' : '';
+    const valuesHeader = hasValues ? ' Values |' : '';
     lines.push(
       '',
-      `| Column |${nameHeader} Type | Description |`,
-      `|:-------|${hasNames ? ':-------------|' : ''}:-----|:------------|`,
+      `| Column |${nameHeader} Type | Description |${valuesHeader}`,
+      `|:-------|${hasNames ? ':-------------|' : ''}:-----|:------------|${hasValues ? ':-------|' : ''}`,
     );
 
     for (const col of result.columns) {
-      const description = escapeTableCell(col.description ?? '') || '—';
+      const description = formatMultilineTableCell(col.description ?? '') || '—';
       const name = col.name ?? '';
       const label = /[\r\n]/.test(name)
         ? markdownTableCodeSpan(JSON.stringify(name))
         : escapeTableCell(name);
+      const valuesCell = col.values
+        ? `${col.values.map(formatTableValueCodeSpan).join(', ')}${col.valuesComplete === false ? ', …' : ''}`
+        : '—';
       lines.push(
-        `| ${markdownTableCodeSpan(col.fieldName)} |${hasNames ? ` ${label} |` : ''} ${escapeTableCell(col.dataType)} | ${description} |`,
+        `| ${markdownTableCodeSpan(col.fieldName)} |${hasNames ? ` ${label} |` : ''} ${escapeTableCell(col.dataType)} | ${description} |${hasValues ? ` ${valuesCell} |` : ''}`,
       );
     }
 

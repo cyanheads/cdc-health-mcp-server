@@ -5,6 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { blankAsUndefined } from '@/mcp-server/schemas/blank-as-unset.js';
 import { datasetIdSchema } from '@/mcp-server/schemas/dataset-id.js';
 import { getSocrataService } from '@/services/socrata/socrata-service.js';
 import {
@@ -13,7 +14,12 @@ import {
   type QueryResult,
   REQUEST_TIMEOUT_TEXT,
 } from '@/services/socrata/types.js';
-import { escapeTableCell, markdownBlockquote, markdownCodeSpan } from '@/utils/markdown.js';
+import {
+  escapeTableCell,
+  formatLiteralTableCell,
+  markdownBlockquote,
+  markdownCodeSpan,
+} from '@/utils/markdown.js';
 import { nonBlank } from '@/utils/text.js';
 
 /**
@@ -21,7 +27,7 @@ import { nonBlank } from '@/utils/text.js';
  * `limit` is clamped to it and the clamp disclosed, rather than the call rejected. SODA sets no
  * maximum of its own; `select` narrows each row of a wide dataset.
  */
-const MAX_LIMIT = 1000;
+const MAX_LIMIT = 5000;
 const MAX_LIMIT_TEXT = MAX_LIMIT.toLocaleString('en-US');
 /**
  * Ceiling on `offset`, mirrored in the input schema and used to decide whether a
@@ -35,8 +41,9 @@ type Row = Record<string, unknown>;
 
 /** One table cell, as `format()` renders it. */
 function renderCell(value: unknown): string {
-  const text = typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value);
-  return escapeTableCell(text);
+  if (value == null) return '';
+  if (typeof value === 'string') return formatLiteralTableCell(value);
+  return escapeTableCell(JSON.stringify(value));
 }
 
 /** One table line over `columns`, with an empty cell for each column the row omits. */
@@ -151,6 +158,55 @@ function resumeAdvice(
 const NO_MATCH_NOTICE =
   'No rows matched the query. Verify string values are spelled exactly as stored (check with a GROUP BY enumeration), confirm numeric/date filters match the column type from the schema, or broaden the WHERE clause.';
 
+const CASE_SENSITIVE_TIP =
+  " SoQL text comparisons are case-sensitive — if case may differ, try upper(column)='VALUE' (e.g., upper(state_territory)='UT').";
+
+const UNICODE_LETTER = /\p{L}/u;
+
+/**
+ * True when a SoQL `where` clause contains a complete single-quoted string literal holding at
+ * least one Unicode letter (honoring `''` escaped single quotes). One forward pass so an unclosed
+ * quote or repeated `''` runs in strictly linear time.
+ */
+function hasLetterQuotedLiteral(where: string | undefined): boolean {
+  if (!where) return false;
+  let i = 0;
+  while (i < where.length) {
+    if (where[i] !== "'") {
+      i++;
+      continue;
+    }
+    i++;
+    let hasLetter = false;
+    while (i < where.length) {
+      if (where[i] === "'") {
+        if (where[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        if (hasLetter) return true;
+        i++;
+        break;
+      }
+      if (!hasLetter) {
+        const cp = where.codePointAt(i);
+        const step = cp !== undefined && cp > 0xffff ? 2 : 1;
+        if (UNICODE_LETTER.test(where.slice(i, i + step))) hasLetter = true;
+        i += step;
+      } else {
+        i++;
+      }
+    }
+  }
+  return false;
+}
+
+function noMatchNotice(where: string | undefined): string {
+  return hasLetterQuotedLiteral(where)
+    ? `${NO_MATCH_NOTICE}${CASE_SENSITIVE_TIP}`
+    : NO_MATCH_NOTICE;
+}
+
 export const queryDataset = tool('cdc_query_dataset', {
   description:
     'Execute a SoQL query against any CDC dataset. Supports filtering, aggregation, sorting, full-text search, and field selection. Use cdc_discover_datasets to find dataset IDs and cdc_get_dataset_schema to inspect columns before querying.',
@@ -216,12 +272,9 @@ export const queryDataset = tool('cdc_query_dataset', {
   ],
 
   input: z.object({
-    domain: z
-      .enum(CDC_SOCRATA_DOMAINS)
-      .default('data.cdc.gov')
-      .describe(
-        'CDC Socrata host to query. "data.cdc.gov" (default) and "chronicdata.cdc.gov" front the same catalog, so a four-by-four ID returns the same rows from either and the default works whichever host the dataset was found on.',
-      ),
+    domain: blankAsUndefined(z.enum(CDC_SOCRATA_DOMAINS).default('data.cdc.gov')).describe(
+      'CDC Socrata host to query. "data.cdc.gov" (default) and "chronicdata.cdc.gov" front the same catalog, so a four-by-four ID returns the same rows from either and the default works whichever host the dataset was found on.',
+    ),
     datasetId: datasetIdSchema('cdc_query_dataset').describe(
       'Four-by-four dataset identifier (e.g., "bi63-dtpu"). Obtain from cdc_discover_datasets.',
     ),
@@ -241,7 +294,7 @@ export const queryDataset = tool('cdc_query_dataset', {
       .string()
       .optional()
       .describe(
-        'SoQL WHERE clause. Strings must be single-quoted: "state=\'California\' AND year=2020". If a column name matches a SoQL keyword (group, select, where, order, limit, offset, having, search), wrap it in backticks: "`group`=\'By Year\'".',
+        'SoQL WHERE clause. Strings must be single-quoted: "state=\'California\' AND year=2020". Text comparisons are case-sensitive; wrap both sides or normalize case with upper() when unsure (e.g., "upper(state_territory)=\'UT\'"). If a column name matches a SoQL keyword (group, select, where, order, limit, offset, having, search), wrap it in backticks: "`group`=\'By Year\'".',
       ),
     group: z
       .string()
@@ -261,7 +314,7 @@ export const queryDataset = tool('cdc_query_dataset', {
       .max(MAX_OFFSET)
       .default(100)
       .describe(
-        `Rows to return (default 100). One call returns at most ${MAX_LIMIT_TEXT} rows: a larger limit, up to ${MAX_OFFSET_TEXT}, is capped at ${MAX_LIMIT_TEXT}, and the response says so and gives a nextOffset when more rows remain. Up to that cap, a page comes back shorter than limit only at the end of the result set.`,
+        `Rows to return (default 100). One call returns at most ${MAX_LIMIT_TEXT} rows: a larger limit, up to ${MAX_OFFSET_TEXT}, is capped at ${MAX_LIMIT_TEXT}, and the response says so and gives a nextOffset when more rows remain. Up to that cap, a page comes back shorter than limit only at the end of the result set. Pass select on a large page, since row width sets its size.`,
       ),
     offset: z
       .number()
@@ -278,7 +331,7 @@ export const queryDataset = tool('cdc_query_dataset', {
     rows: z
       .array(z.record(z.string(), z.unknown()))
       .describe(
-        'Result rows with requested fields. Most values are strings (including numbers/dates); geo columns return GeoJSON objects.',
+        'Result rows with requested fields. Most values are strings (including numbers/dates); geo columns return GeoJSON objects. Symbols in a footnote column are explained by footnotes on cdc_get_dataset_schema.',
       ),
     rowCount: z.number().describe('Number of rows returned in this response.'),
   }),
@@ -383,7 +436,7 @@ export const queryDataset = tool('cdc_query_dataset', {
     const guidance: string[] = [];
 
     if (rows.length === 0 && input.offset === 0) {
-      guidance.push(NO_MATCH_NOTICE);
+      guidance.push(noMatchNotice(clauses.where));
     } else if (rows.length === 0) {
       /**
        * The data endpoint reports no total, so an offset paged past the end of a real result
@@ -410,7 +463,7 @@ export const queryDataset = tool('cdc_query_dataset', {
           `Offset ${input.offset} is past the end of the result set. The same query returns rows from offset 0, so it matched — the result set holds ${input.offset} row${input.offset === 1 ? '' : 's'} or fewer. Lower offset to page within it.`,
         );
       } else if (matchedAtStart === false) {
-        guidance.push(NO_MATCH_NOTICE);
+        guidance.push(noMatchNotice(clauses.where));
       } else {
         guidance.push(
           `No rows came back at offset ${input.offset}. Either the offset is past the end of the result set or the query matches nothing — the check at offset 0 that separates the two could not be completed. Call again with offset=0: rows there mean the offset ran past the end; none means the filters need checking against the schema and the stored values.`,

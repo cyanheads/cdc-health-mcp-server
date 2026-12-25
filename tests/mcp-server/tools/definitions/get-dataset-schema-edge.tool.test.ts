@@ -260,6 +260,7 @@ describe('cdc_get_dataset_schema — edge cases', () => {
         { column_limit: 1.5 },
         { column_limit: '5' },
         { full_description: 'yes' },
+        { include_values: 'yes' },
         { column_offset: -1 },
         { column_offset: 1.5 },
       ];
@@ -335,7 +336,9 @@ describe('cdc_get_dataset_schema — edge cases', () => {
       const result = await runToolContract(getDatasetSchema, { datasetId: 'AB12-cd34' });
 
       expect(result.isError).toBeFalsy();
-      expect(mockGetMetadata).toHaveBeenCalledWith('ab12-cd34', expect.anything(), 'data.cdc.gov');
+      expect(mockGetMetadata).toHaveBeenCalledWith('ab12-cd34', expect.anything(), 'data.cdc.gov', {
+        includeValues: false,
+      });
     });
 
     it('rejects an ID no case makes valid, keeping the error shape and naming the form', async () => {
@@ -549,7 +552,7 @@ describe('cdc_get_dataset_schema — edge cases', () => {
       expect(rows).toEqual([
         '| `data_value_type` | text | Description of type of data e.g. Value, Percentage, Number |',
         '| `total` | text | Total/Overall breakout category |',
-        '| `range` | text | Low \\| High bounds second line |',
+        '| `range` | text | Low \\| High bounds<br>second line |',
         '| `data_value` | number | Data value |',
       ]);
       // Every rendered row has exactly the three cells the header declares.
@@ -566,6 +569,40 @@ describe('cdc_get_dataset_schema — edge cases', () => {
       const text = (getDatasetSchema.format!(meta)[0] as { type: 'text'; text: string }).text;
       const row = text.split('\n').find((l) => l.startsWith('| `'));
       expect(row).toBe('| `a\\|b` | text number | — |');
+    });
+
+    it('renders Display name and Values columns together cleanly and omits Values on an empty window', async () => {
+      const meta: DatasetMetadata = {
+        name: 'Combined Columns',
+        columns: [
+          {
+            fieldName: 'state',
+            name: 'State Name',
+            dataType: 'text',
+            description: 'Jurisdiction',
+            values: ['WA', 'OR'],
+            valuesComplete: true,
+          },
+          {
+            fieldName: 'deaths',
+            dataType: 'number',
+            description: 'Count',
+          },
+        ],
+      };
+      const text = (getDatasetSchema.format!(meta)[0] as { type: 'text'; text: string }).text;
+      expect(text).toContain('| Column | Display name | Type | Description | Values |');
+      expect(text).toContain('| `state` | State Name | text | Jurisdiction | `WA`, `OR` |');
+      expect(text).toContain('| `deaths` |  | number | Count | — |');
+
+      // Empty window (column_offset past the end) with include_values: true omits Values column
+      mockGetMetadata.mockResolvedValue(meta);
+      const pastEnd = await runToolContract(getDatasetSchema, {
+        datasetId: 'ab12-cd34',
+        include_values: true,
+        column_offset: 10,
+      });
+      expect(contentText(pastEnd)).not.toContain('| Values |');
     });
   });
 });

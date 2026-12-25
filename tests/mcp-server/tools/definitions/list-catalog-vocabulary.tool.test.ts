@@ -738,5 +738,50 @@ describe('cdc_list_catalog_vocabulary', () => {
       expect(cells.map(readBack)).toContain(hostile.value);
       expect(strayElements(cells[0] ?? '', [])).toEqual([]);
     });
+
+    it('renders vocabulary terms with edge whitespace or line breaks as JSON code spans (#103)', async () => {
+      mockListCategories.mockResolvedValue([
+        { value: 'Vaccinations', datasetCount: 89 },
+        { value: 'Cessation Coverage ', datasetCount: 8 },
+        { value: 'Traumatic Brain Injury ', datasetCount: 3 },
+      ]);
+      mockListTags.mockResolvedValue([{ value: 'line1\nline2', datasetCount: 1 }]);
+      const result = await runToolContract(listCatalogVocabulary, {});
+
+      expect(result.structuredContent).toMatchObject({
+        categories: [
+          { value: 'Vaccinations', datasetCount: 89 },
+          { value: 'Cessation Coverage ', datasetCount: 8 },
+          { value: 'Traumatic Brain Injury ', datasetCount: 3 },
+        ],
+        tags: [{ value: 'line1\nline2', datasetCount: 1 }],
+      });
+      const rendered = contentText(result);
+      expect(rendered).toContain('| Vaccinations | 89 |');
+      expect(rendered).toContain('| `"Cessation Coverage "` | 8 |');
+      expect(rendered).toContain('| `"Traumatic Brain Injury "` | 3 |');
+      expect(rendered).toContain('| `"line1\\nline2"` | 1 |');
+
+      const cells = renderedCells(renderMarkdown(rendered));
+      expect(cells).toContain('<code>&quot;Cessation Coverage &quot;</code>');
+      expect(cells).toContain('<code>&quot;Traumatic Brain Injury &quot;</code>');
+      expect(cells).toContain('<code>&quot;line1\\nline2&quot;</code>');
+    });
+
+    it('treats blank or whitespace-only domain as unset while preserving null and explicit domain (#113)', async () => {
+      for (const domain of ['', '   ', null, undefined]) {
+        const result = await runToolContract(
+          listCatalogVocabulary,
+          (domain === undefined ? {} : { domain }) as Record<string, unknown>,
+        );
+        expect(result.isError).toBeFalsy();
+        expect((result.structuredContent as { domain: string }).domain).toBe('data.cdc.gov');
+      }
+      const chronic = await runToolContract(listCatalogVocabulary, {
+        domain: 'chronicdata.cdc.gov',
+      });
+      expect(chronic.isError).toBeFalsy();
+      expect((chronic.structuredContent as { domain: string }).domain).toBe('chronicdata.cdc.gov');
+    });
   });
 });

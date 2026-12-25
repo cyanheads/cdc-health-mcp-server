@@ -378,5 +378,19 @@ describe('cdc_discover_datasets — edge cases', () => {
       expect(text).toContain('Dataset Two');
       expect(text).toContain('Dataset Three');
     });
+
+    it('composes empty-page guidance with the time-order shift warning via one notice writer', async () => {
+      mockDiscover.mockResolvedValue({ datasets: [], totalCount: 5 });
+      const ctx = createMockContext({ errors: discoverDatasets.errors });
+      const notice = vi.spyOn(ctx.enrich, 'notice');
+      await discoverDatasets.handler(
+        discoverDatasets.input.parse({ order: 'updated', offset: 0, limit: 10 }),
+        ctx,
+      );
+      expect(notice).toHaveBeenCalledTimes(1);
+      const text = getEnrichment(ctx).notice as string;
+      expect(text).toContain('No datasets found');
+      expect(text).toContain('dataset_id');
+    });
   });
 });

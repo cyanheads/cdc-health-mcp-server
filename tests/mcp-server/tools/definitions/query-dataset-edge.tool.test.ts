@@ -465,14 +465,14 @@ describe('cdc_query_dataset — edge cases', () => {
       expect(text).toContain('42');
     });
 
-    it('handles row where value contains a newline', () => {
+    it('handles row where value contains a newline by rendering a JSON code span', () => {
       const blocks = queryDataset.format!({
         rows: [{ note: 'line1\nline2', id: '1' }],
         rowCount: 1,
       });
       const text = (blocks[0] as { type: 'text'; text: string }).text;
-      // newlines in cell values should be collapsed to spaces
-      expect(text).toContain('line1 line2');
+      // Line breaks stay visible as a JSON string code span rather than collapsing or splitting the row.
+      expect(text).toContain('| `"line1\\nline2"` | 1 |');
     });
 
     it('handles row where value is a number (not string)', () => {
@@ -540,6 +540,20 @@ describe('cdc_query_dataset — edge cases', () => {
       const desc = queryDataset.input.shape.where.description;
       expect(desc).toMatch(/backtick/i);
       expect(desc).toContain('group');
+    });
+
+    it('where description states text comparisons are case-sensitive and shows upper()', () => {
+      const desc = queryDataset.input.shape.where.description ?? '';
+      expect(desc).toMatch(/case-sensitive/i);
+      expect(desc).toContain("upper(state_territory)='UT'");
+    });
+  });
+
+  describe('output schema — rows description', () => {
+    it('points footnote-column symbols to footnotes on cdc_get_dataset_schema (#107)', () => {
+      const desc = queryDataset.output.shape.rows.description ?? '';
+      expect(desc).toContain('footnotes');
+      expect(desc).toContain('cdc_get_dataset_schema');
     });
   });
 

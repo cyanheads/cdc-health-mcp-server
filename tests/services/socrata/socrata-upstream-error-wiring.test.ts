@@ -18,6 +18,7 @@ import { queryDataset } from '@/mcp-server/tools/definitions/query-dataset.tool.
 import { initSocrataService } from '@/services/socrata/socrata-service.js';
 import { type ContractError, contractError } from '../../helpers/contract-error.js';
 import { contentText } from '../../helpers/contract-text.js';
+import { readBack, renderMarkdown } from '../../helpers/markdown-render.js';
 import { readResourceError } from '../../helpers/resource-read.js';
 
 type Failure = { name: string; install: () => void };
@@ -145,5 +146,67 @@ describe('Socrata definitions — upstream_error wiring', () => {
     expect(err.message).toContain('A narrower where or select, or a smaller limit, answers sooner');
     const text = contentText(result);
     expect(text).toContain('A narrower where or select, or a smaller limit, answers sooner');
+  });
+
+  it('wires HTML 403 with caller text to invalid_query on query and discover, keeping JSON 403 access_denied', async () => {
+    const html403 =
+      '<html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1></body></html>';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () => new Response(html403, { status: 403, headers: { 'Content-Type': 'text/html' } }),
+    );
+
+    const queryResult = await runToolContract(queryDataset, {
+      datasetId: 'ijqb-a7ye',
+      where: "geography='Utah' AND 1=1",
+    });
+    const queryErr = (queryResult.structuredContent as { error: ContractError }).error;
+    expect(queryErr.data).toMatchObject({ reason: 'invalid_query' });
+    expect(queryErr.message).toMatch(/refused the wording/i);
+    expect(contentText(queryResult)).toMatch(/refused the wording/i);
+
+    const discoverResult = await runToolContract(discoverDatasets, { query: '<script>' });
+    const discoverErr = (discoverResult.structuredContent as { error: ContractError }).error;
+    expect(discoverErr.data).toMatchObject({ reason: 'invalid_query' });
+    expect(contentText(discoverResult)).toMatch(/refused the wording/i);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({ error: true, message: 'no row or column access to non-tabular tables' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+    const deniedResult = await runToolContract(queryDataset, {
+      datasetId: 'cnd2-a6zw',
+      where: "geography='Utah'",
+    });
+    const deniedErr = (deniedResult.structuredContent as { error: ContractError }).error;
+    expect(deniedErr.data).toMatchObject({ reason: 'access_denied' });
+  });
+
+  it('renders the grouped-without-select count(*) suggestion as a code span with no stray emphasis', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            errorCode: 'query.soql.column-not-in-group-bys',
+            data: { column: 'vaccine' },
+            message: "Column 'vaccine' is not in group by",
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+    const result = await runToolContract(queryDataset, {
+      datasetId: 'ijqb-a7ye',
+      group: 'geography',
+    });
+    const err = (result.structuredContent as { error: ContractError }).error;
+    expect(err.data).toMatchObject({ reason: 'invalid_query' });
+    expect(err.message).toContain('select="geography, count(*) as count"');
+
+    const html = renderMarkdown(contentText(result));
+    expect(html).not.toContain('<em>');
+    const codes = [...html.matchAll(/<code>([\s\S]*?)<\/code>/g)].map((m) => readBack(m[1] ?? ''));
+    expect(codes).toContain('geography, count(*) as count');
   });
 });

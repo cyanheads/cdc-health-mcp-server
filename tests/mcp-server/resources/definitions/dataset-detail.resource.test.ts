@@ -251,9 +251,60 @@ describe('cdc://datasets/{datasetId}', () => {
     });
 
     it('names the fields it carries in its description', () => {
-      for (const field of ['temporalCoverage', 'updateFrequency', 'citation', 'license']) {
+      for (const field of [
+        'temporalCoverage',
+        'updateFrequency',
+        'citation',
+        'footnotes',
+        'license',
+      ]) {
         expect(datasetDetailResource.description).toContain(field);
       }
+    });
+
+    it('forwards footnotes and never emits cached column values (#107, #108)', async () => {
+      const actual = await vi.importActual<typeof import('@/services/socrata/socrata-service.js')>(
+        '@/services/socrata/socrata-service.js',
+      );
+      const real = new actual.SocrataService();
+      mockGetMetadata.mockImplementation((...args: unknown[]) =>
+        real.getMetadata(args[0] as string, args[1] as AbortSignal | undefined),
+      );
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
+      fetchSpy.mockImplementation(async (input) =>
+        String(input).includes('/api/views/')
+          ? json({
+              name: 'Kindergarten Vaccination',
+              columns: [
+                {
+                  fieldName: 'geography_type',
+                  dataTypeName: 'text',
+                  cachedContents: {
+                    count: '8753',
+                    top: [
+                      { item: 'States', count: '8000' },
+                      { item: 'National', count: '753' },
+                    ],
+                  },
+                },
+              ],
+              metadata: {
+                custom_fields: {
+                  'Data Quality': { Footnotes: ' *Data Quality footnote. ' },
+                  'Common Core': { Footnotes: 'Common Core footnote.' },
+                },
+              },
+            })
+          : json([{ count: '8753' }]),
+      );
+      const ctx = createMockContext({ errors: datasetDetailResource.errors });
+      const params = datasetDetailResource.params!.parse({ datasetId: 'ijqb-a7ye' });
+      const result = (await datasetDetailResource.handler(params, ctx)) as DatasetMetadata;
+
+      expect(result.footnotes).toBe('*Data Quality footnote.');
+      expect(result.columns[0]).not.toHaveProperty('values');
+      expect(result.columns[0]).not.toHaveProperty('valuesComplete');
     });
   });
 
