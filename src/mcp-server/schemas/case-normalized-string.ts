@@ -53,6 +53,12 @@ export interface CaseNormalizedStringOptions {
   letterCase: 'lower' | 'upper';
   /** The advertised pattern, applied to the folded value. */
   pattern: RegExp;
+  /**
+   * Optional unconditional pre-pass applied before `normalizeInputCase` (for example, normalizing
+   * Unicode en dashes to ASCII hyphens so ASCII case folding and `CDC_NORMALIZE_INPUT_CASE=false`
+   * both see the normalized separator).
+   */
+  preNormalize?: (value: string) => string;
 }
 
 /**
@@ -71,14 +77,16 @@ export function caseNormalizedString({
   field,
   letterCase,
   pattern,
+  preNormalize,
 }: CaseNormalizedStringOptions) {
   return z
     .string()
-    .overwrite((value) =>
-      normalizeInputCase(value, { definition, field }, (sent) => {
+    .overwrite((value) => {
+      const prepared = preNormalize ? preNormalize(value) : value;
+      return normalizeInputCase(prepared, { definition, field }, (sent) => {
         const folded = letterCase === 'upper' ? sent.toUpperCase() : sent.toLowerCase();
         return pattern.test(folded) ? folded : undefined;
-      }),
-    )
+      });
+    })
     .regex(pattern, { error });
 }

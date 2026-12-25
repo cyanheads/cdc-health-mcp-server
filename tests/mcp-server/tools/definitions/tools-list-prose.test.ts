@@ -22,13 +22,13 @@ const TOOLS = serverTools('duckdb');
  * and unquoted. A change that adds prose past a ceiling raises it here, in the same change.
  */
 const PROSE_CEILING_BYTES: Record<string, number> = {
-  cdc_discover_datasets: 6772,
-  cdc_get_dataset_schema: 5831,
+  cdc_discover_datasets: 7171,
+  cdc_get_dataset_schema: 6727,
   cdc_list_catalog_vocabulary: 5113,
-  cdc_query_dataset: 4384,
-  cdc_query_wonder: 16045,
-  cdc_dataframe_describe: 1841,
-  cdc_dataframe_query: 3071,
+  cdc_query_dataset: 4664,
+  cdc_query_wonder: 16963,
+  cdc_dataframe_describe: 2117,
+  cdc_dataframe_query: 3062,
 };
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -133,8 +133,8 @@ describe('tools/list prose', () => {
   it('advertises the same structure, prose aside', async () => {
     const stripped = (await listTools()).map(withoutDescriptions) as ListedTool[];
     /**
-     * The year bounds run to the current year, so the snapshot names it rather than the number
-     * a later year would contradict.
+     * `year_range.{from,to}` drops any schema-level `.max()` so a long-running process never pins
+     * the provisional end year at startup; the handler enforces each database's live span.
      */
     const wonder = stripped.find((tool) => tool.name === 'cdc_query_wonder');
     if (!wonder) throw new Error('tools/list carries no cdc_query_wonder');
@@ -143,10 +143,10 @@ describe('tools/list prose', () => {
         year_range: { properties: { from: { maximum: Json }; to: { maximum: Json } } };
       }
     ).year_range.properties;
-    const year = new Date().getUTCFullYear();
-    expect([range.from.maximum, range.to.maximum]).toEqual([year, year]);
-    range.from.maximum = 'current UTC year';
-    range.to.maximum = 'current UTC year';
+    expect([range.from.maximum, range.to.maximum]).toEqual([
+      Number.MAX_SAFE_INTEGER,
+      Number.MAX_SAFE_INTEGER,
+    ]);
 
     /** Codes and `retryable` never reach tools/list, so they are pinned off the definitions. */
     const contracts = TOOLS.map((tool) => ({

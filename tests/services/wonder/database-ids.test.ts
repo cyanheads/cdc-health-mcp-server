@@ -15,12 +15,15 @@
  * @module tests/services/wonder/database-ids
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  resetObservedFinalVintage,
   WONDER_DATABASE_SPECS,
   WONDER_DATABASES,
   WONDER_DEFAULT_DATABASE,
-  WONDER_YEAR_BOUNDS,
+  WONDER_FINAL_VINTAGE_BASELINE,
+  WONDER_FIRST_YEAR,
+  wonderYearSpan,
 } from '@/services/wonder/types.js';
 
 /** The request page each pinned ID resolved to when the mapping was verified. */
@@ -36,6 +39,11 @@ const REQUEST_PAGE: Record<string, string> = {
 const UNALLOCATED_ID = 'D177';
 
 describe('WONDER database IDs', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    resetObservedFinalVintage();
+  });
+
   it('pins one distinct ID per selectable database', () => {
     const ids = WONDER_DATABASES.map((d) => WONDER_DATABASE_SPECS[d].id);
     expect(ids).toEqual(['D76', 'D176', 'D158', 'D77', 'D157']);
@@ -46,18 +54,34 @@ describe('WONDER database IDs', () => {
     expect(WONDER_DATABASE_SPECS[WONDER_DEFAULT_DATABASE].id).toBe('D76');
   });
 
-  it('gives every database an ordered span inside the advertised bounds', () => {
+  it('gives every database an ordered live span starting at or after WONDER_FIRST_YEAR', () => {
+    const provisionalSpan = wonderYearSpan('provisional');
     for (const database of WONDER_DATABASES) {
-      const spec = WONDER_DATABASE_SPECS[database];
-      expect(spec.firstYear).toBeLessThanOrEqual(spec.lastYear);
-      expect(spec.firstYear).toBeGreaterThanOrEqual(WONDER_YEAR_BOUNDS.first);
-      expect(spec.lastYear).toBeLessThanOrEqual(WONDER_YEAR_BOUNDS.last);
+      const span = wonderYearSpan(database);
+      expect(span.firstYear).toBeLessThanOrEqual(span.latestAvailableYear);
+      expect(span.latestAvailableYear).toBeLessThanOrEqual(span.maxRequestedYear);
+      expect(span.firstYear).toBeGreaterThanOrEqual(WONDER_FIRST_YEAR);
+      expect(span.maxRequestedYear).toBeLessThanOrEqual(provisionalSpan.maxRequestedYear);
     }
   });
 
-  it('runs the provisional database through the current year, since it rolls forward weekly', () => {
-    expect(WONDER_DATABASE_SPECS.provisional.lastYear).toBe(new Date().getUTCFullYear());
-    expect(WONDER_YEAR_BOUNDS.last).toBe(WONDER_DATABASE_SPECS.provisional.lastYear);
+  it('computes rolling spans per call for provisional and 2018-on final databases', () => {
+    const now = new Date('2028-04-15T00:00:00Z');
+    expect(wonderYearSpan('provisional', now)).toEqual({
+      firstYear: 2018,
+      latestAvailableYear: 2028,
+      maxRequestedYear: 2028,
+    });
+    expect(wonderYearSpan('underlying_2018_2024', now)).toEqual({
+      firstYear: 2018,
+      latestAvailableYear: WONDER_FINAL_VINTAGE_BASELINE,
+      maxRequestedYear: 2027,
+    });
+    expect(wonderYearSpan('underlying_1999_2020', now)).toEqual({
+      firstYear: 1999,
+      latestAvailableYear: 2020,
+      maxRequestedYear: 2020,
+    });
   });
 
   it('names an underlying-cause twin for exactly the redundant multiple-cause databases', () => {
@@ -73,7 +97,8 @@ describe('WONDER database IDs', () => {
       expect(spec.multipleCause).toBe(true);
       expect(twin.multipleCause).toBe(false);
       expect(twin.firstYear).toBe(spec.firstYear);
-      expect(twin.lastYear).toBe(spec.lastYear);
+      expect(twin.spanKind).toBe(spec.spanKind);
+      expect(twin.fixedLastYear).toBe(spec.fixedLastYear);
       expect(twin.raceVariable).toBe(spec.raceVariable);
     }
     expect(WONDER_DATABASE_SPECS.provisional.underlyingCauseTwin).toBeUndefined();

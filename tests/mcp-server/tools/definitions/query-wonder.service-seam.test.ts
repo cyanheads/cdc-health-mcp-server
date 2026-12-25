@@ -12,15 +12,15 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 import { queryWonder } from '@/mcp-server/tools/definitions/query-wonder.tool.js';
-import { WONDER_DATABASE_SPECS } from '@/services/wonder/types.js';
+import { resetObservedFinalVintage, wonderYearSpan } from '@/services/wonder/types.js';
 import { initWonderService } from '@/services/wonder/wonder-service.js';
 import { contentText } from '../../../helpers/contract-text.js';
 
+const fixture = (name: string) =>
+  readFileSync(new URL(`../../../fixtures/wonder/${name}`, import.meta.url), 'utf8');
+
 /** A real D158 response (race × age group, cause C00, 2024), captured from WONDER unchanged. */
-const D158_RESPONSE = readFileSync(
-  new URL('../../../fixtures/wonder/d158-race-age-c00-2024.response.xml', import.meta.url),
-  'utf8',
-);
+const D158_RESPONSE = fixture('d158-race-age-c00-2024.response.xml');
 
 const OK_TABLE = `<results><data-table>
   <r><c l="1999"/><c v="2,391,399"/><c v="279,040,168"/><c v="857.0"/><c v="875.6"/></r>
@@ -47,6 +47,7 @@ describe('cdc_query_wonder over the real service', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
+    resetObservedFinalVintage();
   });
 
   it('keeps caveat and message links in structuredContent and in content[]', async () => {
@@ -460,7 +461,7 @@ describe('cdc_query_wonder over the real service', () => {
 
       it('keeps the undated wording when the response names no data-through date', async () => {
         /** Undated, the partial year is the database's last year: the current one. */
-        const CURRENT_YEAR = WONDER_DATABASE_SPECS.provisional.lastYear;
+        const CURRENT_YEAR = wonderYearSpan('provisional').latestAvailableYear;
         const undated = MONTHS.replace(/ vintage="[^"]*"/, '');
         expect(undated).not.toBe(MONTHS);
         const { notice } = await replayMonths(undated, CURRENT_YEAR);
@@ -471,6 +472,71 @@ describe('cdc_query_wonder over the real service', () => {
         ).toBe(true);
         expect(notice).not.toContain('is itself partial');
       });
+    });
+
+    it('emits both partial-year and withheld-cause notices when a response rolls past startup year with year_range omitted', async () => {
+      const shifted = fixture('d176-2025-2026-partial-year.response.xml')
+        .replaceAll('2026', '2027')
+        .replaceAll('2025', '2026');
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(shifted));
+      const allCause = await runToolContract(queryWonder, {
+        database: 'provisional',
+        group_by: ['year'],
+      });
+      expect(allCause.isError).toBeFalsy();
+      expect((allCause.structuredContent as { notice?: string }).notice).toContain(
+        'The provisional database holds 2027 only through October 17, 2027',
+      );
+
+      initWonderService();
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(shifted));
+      const withheld = await runToolContract(queryWonder, {
+        database: 'provisional',
+        group_by: ['year'],
+        cause_icd10: 'X42',
+      });
+      expect(withheld.isError).toBeFalsy();
+      const notice = (withheld.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('The provisional database holds 2027 only through October 17, 2027');
+      expect(notice).toContain('CDC withholds the cause');
+      expect(notice).toContain('May 2, 2027');
+      expect(contentText(withheld)).toContain('May 2, 2027');
+    });
+
+    it('accepts year_range for a newly rolled-over year under fake timers and rejects future years in the handler', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2027-02-01T00:00:00Z'));
+      const shifted = fixture('d176-2025-2026-partial-year.response.xml')
+        .replaceAll('2026', '2027')
+        .replaceAll('2025', '2026');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(shifted));
+      const ok = await runToolContract(queryWonder, {
+        database: 'provisional',
+        year_range: { from: 2027, to: 2027 },
+      });
+      expect(ok.isError).toBeFalsy();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      fetchSpy.mockClear();
+      const future = await runToolContract(queryWonder, {
+        database: 'provisional',
+        year_range: { from: 2028, to: 2028 },
+      });
+      expect(future.isError).toBe(true);
+      expect(
+        (future.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
+      ).toBe('invalid_query');
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const extreme = await runToolContract(queryWonder, {
+        database: 'provisional',
+        year_range: { from: 2018, to: 99999999 },
+      });
+      expect(extreme.isError).toBe(true);
+      expect(
+        (extreme.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
+      ).toBe('invalid_query');
+      expect(fetchSpy).not.toHaveBeenCalled();
     });
 
     it('names the partial year, not the lag, on the withheld-cause count itself', async () => {
@@ -597,6 +663,216 @@ describe('cdc_query_wonder over the real service', () => {
       expect(sc.rows[0]).toMatchObject({ year: '2019', month: 'Jan., 2019', deaths: 257649 });
       expect(sc.cellNotes).toHaveLength(36);
       expect(notice).toContain('Not Applicable (36 cells)');
+    });
+  });
+
+  describe('show_hidden_rows opt-in on captured responses', () => {
+    it('returns all 8 years (3 zeros, 5 suppressed) for D158 A82 with show_hidden_rows: true', async () => {
+      const spy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue(new Response(fixture('d158-a82-by-year-unhidden.response.xml')));
+      const result = await runToolContract(queryWonder, {
+        database: 'underlying_2018_2024',
+        cause_icd10: 'A82',
+        show_hidden_rows: true,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(spy).toHaveBeenCalledTimes(1);
+      const body = spy.mock.calls[0]?.[1]?.body;
+      const xml = body instanceof URLSearchParams ? (body.get('request_xml') ?? '') : '';
+      expect(xml).toContain('<parameter><name>O_show_zeros</name><value>true</value></parameter>');
+      expect(xml).toContain(
+        '<parameter><name>O_show_suppressed</name><value>true</value></parameter>',
+      );
+
+      const sc = result.structuredContent as {
+        rows: Record<string, unknown>[];
+        databaseTitle: string;
+        effectiveQuery: string;
+        messages: string[];
+        suppressedCount: number;
+        cellNotes: unknown[];
+      };
+      expect(sc.databaseTitle).toBe('Underlying Cause of Death, 2018-2025, Single Race');
+      expect(sc.effectiveQuery).toContain('Underlying Cause of Death, 2018-2025, Single Race');
+      expect(sc.effectiveQuery).toContain('show_hidden_rows');
+      expect(sc.rows).toHaveLength(8);
+      expect(sc.messages).toEqual([]);
+      expect(sc.suppressedCount).toBe(15);
+      expect(sc.cellNotes).toHaveLength(15);
+      const text = contentText(result);
+      expect(text).toContain('Underlying Cause of Death, 2018-2025, Single Race');
+      expect(text).toContain('| 2020 | 0 |');
+      expect(text).toContain('| 2025 | Suppressed |');
+    });
+
+    it('warns that 0 means withheld or none inside the provisional lag window when show_hidden_rows is true', async () => {
+      const spy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue(
+          new Response(fixture('d176-x72-ages-1-14-2026-month-unhidden.response.xml')),
+        );
+      const result = await runToolContract(queryWonder, {
+        database: 'provisional',
+        group_by: ['month'],
+        cause_icd10: 'X72',
+        age_groups: ['1-4', '5-14'],
+        year_range: { from: 2026, to: 2026 },
+        show_hidden_rows: true,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(spy).toHaveBeenCalledTimes(1);
+      const sc = result.structuredContent as { rows: Record<string, unknown>[]; notice?: string };
+      expect(sc.rows).toHaveLength(12);
+      expect(sc.notice).toContain('after June 27, 2026');
+      expect(sc.notice).toContain('withheld or none, not confirmed zero deaths');
+      expect(contentText(result)).toContain('withheld or none, not confirmed zero deaths');
+    });
+
+    it('notes that show_hidden_rows has no effect on leading_causes and suppresses the unhidden-zero warning there', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(fixture('d158-leading-causes-narrow-unhidden.response.xml')),
+      );
+      const result = await runToolContract(queryWonder, {
+        database: 'underlying_2018_2024',
+        group_by: ['leading_causes'],
+        cause_icd10: 'V01-Y89',
+        age_groups: ['1-4'],
+        year_range: { from: 2024, to: 2024 },
+        show_hidden_rows: true,
+      });
+      expect(result.isError).toBeFalsy();
+      const sc = result.structuredContent as {
+        rows: unknown[];
+        messages: string[];
+        notice?: string;
+      };
+      expect(sc.rows).toHaveLength(3);
+      expect(sc.messages[0]).toContain(
+        'zero rows, suppressed rows, and Percent of Total are not available',
+      );
+      expect(sc.notice).toContain('show_hidden_rows: true has no effect');
+      expect(sc.notice).toContain('leading_causes');
+      expect(sc.notice).not.toContain('withheld or none');
+      expect(sc.notice).not.toContain('pass show_hidden_rows: true');
+    });
+
+    it('returns 2025 data and CDC 2018-2025 label on D158 and D157 for year_range 2025..2025', async () => {
+      for (const [database, file, expectedLabel] of [
+        [
+          'underlying_2018_2024',
+          'd158-by-year-2018-2025.response.xml',
+          'Underlying Cause of Death, 2018-2025, Single Race',
+        ],
+        [
+          'multiple_2018_2024',
+          'd157-by-year-2018-2025.response.xml',
+          'Multiple Cause of Death, 2018-2025, Single Race',
+        ],
+      ] as const) {
+        initWonderService();
+        const spy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockClear()
+          .mockResolvedValue(new Response(fixture(file)));
+        const result = await runToolContract(queryWonder, {
+          database,
+          year_range: { from: 2025, to: 2025 },
+        });
+        expect(result.isError).toBeFalsy();
+        expect(spy).toHaveBeenCalledTimes(1);
+        const sc = result.structuredContent as {
+          databaseTitle: string;
+          effectiveQuery: string;
+          rows: Record<string, unknown>[];
+        };
+        expect(sc.databaseTitle).toBe(expectedLabel);
+        expect(sc.effectiveQuery).toContain(expectedLabel);
+        expect(sc.rows.at(-1)).toMatchObject({ year: '2025', deaths: 3096843 });
+        expect(contentText(result)).toContain(expectedLabel);
+      }
+    });
+
+    it('combines clock rollover, omitted year_range, withheld cause, and show_hidden_rows: true', async () => {
+      const shifted = fixture('d176-x72-ages-1-14-2026-month-unhidden.response.xml')
+        .replaceAll('2026', '2027')
+        .replaceAll('2025', '2026');
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(shifted));
+      const result = await runToolContract(queryWonder, {
+        database: 'provisional',
+        group_by: ['month'],
+        cause_icd10: 'X72',
+        age_groups: ['1-4', '5-14'],
+        show_hidden_rows: true,
+      });
+      expect(result.isError).toBeFalsy();
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain(
+        'The provisional database holds 2027 only through December 12, 2027',
+      );
+      expect(notice).toContain('after June 27, 2027');
+      expect(notice).toContain('withheld or none, not confirmed zero deaths');
+      expect(contentText(result)).toContain('withheld or none, not confirmed zero deaths');
+    });
+
+    it('surfaces enriched unreleased-year error and advances row bound once vintage 2026 is observed', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2027-02-01T00:00:00Z'));
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(fixture('d158-year-2026-error.response.xml'), { status: 500 }),
+      );
+      const rejected = await runToolContract(queryWonder, {
+        database: 'underlying_2018_2024',
+        year_range: { from: 2026, to: 2026 },
+      });
+      expect(rejected.isError).toBe(true);
+      const err = (
+        rejected.structuredContent as { error: { message: string; data: { reason: string } } }
+      ).error;
+      expect(err.data.reason).toBe('invalid_query');
+      expect(err.message).toContain("Invalid 'Year/Month' codes were found: '2026'");
+      expect(err.message).toContain('end year_range earlier');
+      expect(err.message).toContain('provisional');
+
+      // Once D158 responds with vintage="2026", omitted-year_range row bound grows to 9 years (11,151 > 10,000).
+      initWonderService();
+      const body2026 = fixture('d158-by-year-2018-2025.response.xml')
+        .replace('vintage="2025"', 'vintage="2026"')
+        .replaceAll('2018-2025', '2018-2026');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body2026));
+      const ok = await runToolContract(queryWonder, {
+        database: 'underlying_2018_2024',
+        year_range: { from: 2026, to: 2026 },
+      });
+      expect(ok.isError).toBeFalsy();
+      expect((ok.structuredContent as { databaseTitle: string }).databaseTitle).toContain(
+        '2018-2026',
+      );
+
+      fetchSpy.mockClear();
+      const overBound = await runToolContract(queryWonder, {
+        database: 'underlying_2018_2024',
+        group_by: ['year', 'race', 'icd_subchapter'],
+      });
+      expect(overBound.isError).toBe(true);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(
+        (overBound.structuredContent as { error: { message: string } }).error.message,
+      ).toContain('up to 11,151 rows on D158');
+    });
+
+    it('names show_hidden_rows: true in hidden-row notices when show_hidden_rows is false', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(D158_RESPONSE));
+      const result = await runToolContract(queryWonder, {
+        database: 'underlying_2018_2024',
+        group_by: ['race', 'age_group'],
+        cause_icd10: 'C00',
+        year_range: { from: 2024, to: 2024 },
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('show_hidden_rows: true');
+      expect(notice).not.toContain('no input that unhides them');
+      expect(contentText(result)).toContain('show_hidden_rows: true');
     });
   });
 

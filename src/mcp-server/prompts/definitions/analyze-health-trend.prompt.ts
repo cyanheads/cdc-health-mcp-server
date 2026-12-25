@@ -7,10 +7,11 @@
  */
 
 import { prompt, z } from '@cyanheads/mcp-ts-core';
-import { WONDER_YEAR_BOUNDS } from '@/services/wonder/types.js';
+import { WONDER_FIRST_YEAR } from '@/services/wonder/types.js';
+import { nonBlank } from '@/utils/text.js';
 
 export const analyzeHealthTrend = prompt('analyze_health_trend', {
-  description: `Structured workflow for investigating a public health question across CDC data. Picks between the two systems this server reads — CDC WONDER for national mortality (${WONDER_YEAR_BOUNDS.first}–${WONDER_YEAR_BOUNDS.last}, final and provisional), the Socrata catalog for everything else — then guides through: discover relevant datasets, inspect schemas, query for baseline data, compare across time/geography/demographics, and synthesize findings.`,
+  description: `Structured workflow for investigating a public health question across CDC data. Picks between the two systems this server reads — CDC WONDER for national mortality (${WONDER_FIRST_YEAR} through the current year, final and provisional), the Socrata catalog for everything else — then guides through: discover relevant datasets, inspect schemas, query for baseline data, compare across time/geography/demographics, and synthesize findings.`,
   args: z.object({
     topic: z
       .string()
@@ -31,9 +32,11 @@ export const analyzeHealthTrend = prompt('analyze_health_trend', {
       ),
   }),
   generate: (args) => {
-    const timeContext = args.timeRange ? ` Focus on the period ${args.timeRange}.` : '';
-    const geoContext = args.geography
-      ? ` Geographic scope: ${args.geography}.`
+    const timeRange = nonBlank(args.timeRange);
+    const geography = nonBlank(args.geography);
+    const timeContext = timeRange ? ` Focus on the period ${timeRange}.` : '';
+    const geoContext = geography
+      ? ` Geographic scope: ${geography}.`
       : ' Start at the national level.';
 
     return [
@@ -46,7 +49,7 @@ export const analyzeHealthTrend = prompt('analyze_health_trend', {
             '',
             'This server reads two separate CDC systems. Settle which one answers the question before running any query:',
             '',
-            `- \`cdc_query_wonder\` — CDC WONDER mortality. Use it when the question is about deaths and meets all three conditions: national scope, years within ${WONDER_YEAR_BOUNDS.first}–${WONDER_YEAR_BOUNDS.last}, and either a cause expressible as a set of ICD-10 codes or ranges — a code set such as CDC's drug-overdose definition (X40–X44, X60–X64, X85, Y10–Y14) goes in as one list, not one call per code — or a question that ranks or splits causes. Leading causes of death, Hispanic origin, and seasonal (month) questions belong here: group by \`leading_causes\`, \`hispanic_origin\`, or \`month\`. It reports deaths, population, crude rate, and — where age can be standardized — age-adjusted rate, each rate with its 95% confidence interval. Set \`database\` to the era and record type the question needs: final underlying-cause data for 1999–2020 or 2018–2024, provisional data for the most recent years, or a multiple-cause database with \`mcd_icd10\` when the question is about a condition recorded anywhere on the death certificate rather than the one that started the chain. It has no sub-national breakdown at any setting.`,
+            `- \`cdc_query_wonder\` — CDC WONDER mortality. Use it when the question is about deaths and meets all three conditions: national scope, years from ${WONDER_FIRST_YEAR} through the current year, and either a cause expressible as a set of ICD-10 codes or ranges — a code set such as CDC's drug-overdose definition (X40–X44, X60–X64, X85, Y10–Y14) goes in as one list, not one call per code — or a question that ranks or splits causes. Leading causes of death, Hispanic origin, and seasonal (month) questions belong here: group by \`leading_causes\`, \`hispanic_origin\`, or \`month\`. It reports deaths, population, crude rate, and — where age can be standardized — age-adjusted rate, each rate with its 95% confidence interval. Set \`database\` to the era and record type the question needs: final underlying-cause data for 1999–2020 or 2018 through the latest final year, provisional data for the most recent years, or a multiple-cause database with \`mcd_icd10\` when the question is about a condition recorded anywhere on the death certificate rather than the one that started the chain. It has no sub-national breakdown at any setting.`,
             '- `cdc_discover_datasets` → `cdc_get_dataset_schema` → `cdc_query_dataset` — the Socrata catalog. Use it for whatever those conditions rule out: state or county detail, and any non-mortality topic such as vaccination coverage, behavioral risk factors, notifiable-disease surveillance, or environmental measures.',
             '',
             'A question that needs both — a national mortality series alongside a state breakdown — takes both paths. Attribute every number to the system it came from: WONDER and the Socrata mortality datasets are compiled differently, so their totals need not agree.',

@@ -6,6 +6,11 @@
 import { readFileSync } from 'node:fs';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  groupingValueCounts,
+  resetObservedFinalVintage,
+  wonderYearSpan,
+} from '@/services/wonder/types.js';
 import { WonderService } from '@/services/wonder/wonder-service.js';
 
 /**
@@ -45,6 +50,7 @@ describe('WonderService', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
+    resetObservedFinalVintage();
   });
 
   it('POSTs form-urlencoded request_xml to the WONDER controller and parses rows', async () => {
@@ -97,9 +103,9 @@ describe('WonderService', () => {
 
   it.each([
     ['provisional', 'D176', 'Provisional Mortality Statistics, 2018 through Last Week'],
-    ['underlying_2018_2024', 'D158', 'Underlying Cause of Death, 2018-2024, Single Race'],
+    ['underlying_2018_2024', 'D158', 'Underlying Cause of Death, Single Race'],
     ['multiple_1999_2020', 'D77', 'Multiple Cause of Death, 1999-2020'],
-    ['multiple_2018_2024', 'D157', 'Multiple Cause of Death, 2018-2024, Single Race'],
+    ['multiple_2018_2024', 'D157', 'Multiple Cause of Death, Single Race'],
   ] as const)(
     'posts %s to its own controller endpoint and reports it back',
     async (db, id, title) => {
@@ -669,9 +675,31 @@ describe('WonderService', () => {
   it('surfaces a WONDER validation message as an invalid_query error', async () => {
     mockFetch('<message>Invalid column name pop.</message>', 400);
     const service = new WonderService();
-    await expect(service.query({ groupBy: ['year'] })).rejects.toMatchObject({
+    const err = await service.query({ groupBy: ['year'] }).catch((e: unknown) => e);
+    expect(err).toMatchObject({
       data: { reason: 'invalid_query' },
       message: expect.stringContaining('Invalid column name pop'),
+    });
+    expect((err as Error).message).not.toContain('icd_chapter');
+  });
+
+  it.each([
+    [
+      'underlying-cause rejection',
+      "Invalid 'ICD-10 Codes' codes were found: 'X40-X44'. Check the Finder Tool for valid ICD-10 Codes codes.",
+    ],
+    [
+      'multiple-cause rejection',
+      "Invalid 'MCD - ICD-10 Codes' codes were found: 'S00-T88'. Check the Finder Tool for valid MCD - ICD-10 Codes codes.",
+    ],
+  ])('appends icd_chapter/icd_subchapter discovery guidance on an %s', async (_label, body) => {
+    mockFetch(`<results><message>${body}</message></results>`, 500);
+    const service = new WonderService();
+    await expect(
+      service.query({ groupBy: ['year'], causeIcd10: ['X40-X44'] }),
+    ).rejects.toMatchObject({
+      data: { reason: 'invalid_query' },
+      message: expect.stringMatching(/icd_chapter.*icd_subchapter.*cause_code/s),
     });
   });
 
@@ -695,6 +723,92 @@ describe('WonderService', () => {
     mockFetch('<results><message>Processing error.</message></results>', 200);
     const service = new WonderService();
     await expect(service.query({ groupBy: ['year'] })).rejects.toThrow(/no data table/);
+  });
+
+  it('reads databaseTitle from <dataset label> on captured D158/D157 responses and enriches unreleased-year rejections', async () => {
+    const d158 = readFileSync(
+      new URL('../../fixtures/wonder/d158-by-year-2018-2025.response.xml', import.meta.url),
+      'utf8',
+    );
+    const d157 = readFileSync(
+      new URL('../../fixtures/wonder/d157-by-year-2018-2025.response.xml', import.meta.url),
+      'utf8',
+    );
+    const err2026 = readFileSync(
+      new URL('../../fixtures/wonder/d158-year-2026-error.response.xml', import.meta.url),
+      'utf8',
+    );
+
+    mockFetch(d158);
+    const r158 = await new WonderService().query({
+      groupBy: ['year'],
+      database: 'underlying_2018_2024',
+    });
+    expect(r158.databaseTitle).toBe('Underlying Cause of Death, 2018-2025, Single Race');
+    expect(r158.rowCount).toBe(8);
+    expect(r158.rows.at(-1)).toMatchObject({ year: '2025', deaths: 3096843 });
+
+    mockFetch(d157);
+    const r157 = await new WonderService().query({
+      groupBy: ['year'],
+      database: 'multiple_2018_2024',
+    });
+    expect(r157.databaseTitle).toBe('Multiple Cause of Death, 2018-2025, Single Race');
+    expect(r157.rows.at(-1)).toMatchObject({ year: '2025', deaths: 3096843 });
+
+    mockFetch(err2026, 500);
+    await expect(
+      new WonderService().query({
+        groupBy: ['year'],
+        database: 'underlying_2018_2024',
+        yearRange: { from: 2026, to: 2026 },
+      }),
+    ).rejects.toMatchObject({
+      data: { reason: 'invalid_query' },
+      message: expect.stringMatching(
+        /Invalid 'Year\/Month' codes were found: '2026'.*provisional/s,
+      ),
+    });
+
+    // Provisional unreleased-year error advises ending year_range earlier without suggesting provisional itself.
+    mockFetch(err2026, 500);
+    await expect(
+      new WonderService().query({
+        groupBy: ['year'],
+        database: 'provisional',
+        yearRange: { from: 2026, to: 2026 },
+      }),
+    ).rejects.toMatchObject({
+      data: { reason: 'invalid_query' },
+      message: expect.stringContaining('end year_range earlier'),
+    });
+  });
+
+  it('raises the in-process final vintage only from D158/D157 responses, never D76/D77', async () => {
+    const withVintage = (code: string, vintage: string) =>
+      `<page><dataset code="${code}" label="Test ${code}, 2018-${vintage}" vintage="${vintage}"/><data-table><r><c l="${vintage}"/><c v="100"/><c v="1000"/><c v="10.0"/><c v="10.0"/></r></data-table></page>`;
+
+    // A D76 response carrying a higher vintage must not mutate D158/D157's observed final vintage.
+    mockFetch(withVintage('D76', '2029'));
+    await new WonderService().query({ groupBy: ['year'], database: 'underlying_1999_2020' });
+    expect(wonderYearSpan('underlying_2018_2024').latestAvailableYear).toBe(2025);
+
+    // A D158 response carrying vintage="2026" raises the in-process floor for both D158 and D157.
+    mockFetch(withVintage('D158', '2026'));
+    const result = await new WonderService().query({
+      groupBy: ['year'],
+      database: 'underlying_2018_2024',
+    });
+    expect(result.databaseTitle).toBe('Test D158, 2018-2026');
+    expect(wonderYearSpan('underlying_2018_2024').latestAvailableYear).toBe(2026);
+    expect(wonderYearSpan('multiple_2018_2024').latestAvailableYear).toBe(2026);
+    expect(wonderYearSpan('underlying_1999_2020').latestAvailableYear).toBe(2020);
+    expect(
+      groupingValueCounts({
+        database: 'underlying_2018_2024',
+        groupBy: ['year', 'race', 'icd_subchapter'],
+      }).reduce((p, { values }) => p * values, 1),
+    ).toBe(11_151);
   });
 
   it('wraps a network failure as an upstream error', async () => {

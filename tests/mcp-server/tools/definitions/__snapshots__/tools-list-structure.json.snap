@@ -58,7 +58,9 @@
             "type": "string",
             "enum": [
               "dataset_id",
-              "relevance"
+              "relevance",
+              "updated",
+              "created"
             ]
           }
         },
@@ -141,6 +143,12 @@
                   }
                 },
                 "updatedAt": {
+                  "type": "string"
+                },
+                "catalogUpdatedAt": {
+                  "type": "string"
+                },
+                "createdAt": {
                   "type": "string"
                 },
                 "pageViews": {
@@ -300,6 +308,10 @@
           "full_description": {
             "default": false,
             "type": "boolean"
+          },
+          "include_values": {
+            "default": false,
+            "type": "boolean"
           }
         },
         "required": [
@@ -354,6 +366,9 @@
           "citation": {
             "type": "string"
           },
+          "footnotes": {
+            "type": "string"
+          },
           "license": {
             "type": "string"
           },
@@ -376,6 +391,15 @@
                 },
                 "description": {
                   "type": "string"
+                },
+                "values": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "valuesComplete": {
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -902,7 +926,7 @@
               },
               {
                 "type": "string",
-                "pattern": "^[A-Z][0-9]{2}(\\.[0-9]+)?(-[A-Z][0-9]{2}(\\.[0-9]+)?)?$"
+                "pattern": "^(?:O00-O9A|[A-Z][0-9]{2}(\\.[0-9]+)?(-[A-Z][0-9]{2}(\\.[0-9]+)?)?)$"
               },
               {
                 "maxItems": 50,
@@ -918,7 +942,7 @@
                     },
                     {
                       "type": "string",
-                      "pattern": "^[A-Z][0-9]{2}(\\.[0-9]+)?(-[A-Z][0-9]{2}(\\.[0-9]+)?)?$"
+                      "pattern": "^(?:O00-O9A|[A-Z][0-9]{2}(\\.[0-9]+)?(-[A-Z][0-9]{2}(\\.[0-9]+)?)?)$"
                     }
                   ]
                 }
@@ -940,7 +964,7 @@
               },
               {
                 "type": "string",
-                "pattern": "^[A-Z][0-9]{2}(\\.[0-9]+)?(-[A-Z][0-9]{2}(\\.[0-9]+)?)?$"
+                "pattern": "^(?:O00-O9A|[A-Z][0-9]{2}(\\.[0-9]+)?(-[A-Z][0-9]{2}(\\.[0-9]+)?)?)$"
               },
               {
                 "maxItems": 50,
@@ -956,7 +980,7 @@
                     },
                     {
                       "type": "string",
-                      "pattern": "^[A-Z][0-9]{2}(\\.[0-9]+)?(-[A-Z][0-9]{2}(\\.[0-9]+)?)?$"
+                      "pattern": "^(?:O00-O9A|[A-Z][0-9]{2}(\\.[0-9]+)?(-[A-Z][0-9]{2}(\\.[0-9]+)?)?)$"
                     }
                   ]
                 }
@@ -998,18 +1022,22 @@
               "from": {
                 "type": "integer",
                 "minimum": 1999,
-                "maximum": "current UTC year"
+                "maximum": 9007199254740991
               },
               "to": {
                 "type": "integer",
                 "minimum": 1999,
-                "maximum": "current UTC year"
+                "maximum": 9007199254740991
               }
             },
             "required": [
               "from",
               "to"
             ]
+          },
+          "show_hidden_rows": {
+            "default": false,
+            "type": "boolean"
           },
           "limit": {
             "type": "integer",
@@ -1410,7 +1438,7 @@
                       "missing_table",
                       "invalid_sql",
                       "reserved_column_name",
-                      "result_too_large",
+                      "multi_statement",
                       "denied_function",
                       "non_select_statement",
                       "plan_operator_not_allowed",
@@ -1645,7 +1673,7 @@
           "code": -32007
         },
         {
-          "reason": "result_too_large",
+          "reason": "multi_statement",
           "code": -32007
         },
         {

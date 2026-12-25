@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<page>
+<platform>prod</platform>
+<title>Processing Error</title>
+<message><![CDATA[Invalid 'Year/Month' codes were found: '2026'. Check the Finder Tool for valid Year/Month codes.]]></message>
+</page>

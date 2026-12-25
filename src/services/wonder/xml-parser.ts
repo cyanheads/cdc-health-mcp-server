@@ -257,6 +257,56 @@ const MONTHS: readonly string[] = [
  */
 const LEADING_DATE = /^([A-Za-z]+) +(\d{1,2}), *(\d{4})\b/;
 
+/** Metadata read from a response's `<dataset>` element. */
+export interface ParsedDatasetInfo {
+  /** Last date of death a provisional response holds (`YYYY-MM-DD`), when vintage names a date. */
+  dataThrough?: string;
+  /** Four-digit final vintage year (e.g. `2025`), when vintage is a bare 4-digit year. */
+  finalVintage?: number;
+  /** CDC's own dataset title from `<dataset label>`, decoded and trimmed. */
+  label?: string;
+}
+
+/** A bare four-digit final vintage year — `vintage="2025"`. */
+const BARE_YEAR = /^(\d{4})$/;
+
+/**
+ * Read `<dataset label>` and `<dataset vintage>` from a WONDER response in one forward scan.
+ *
+ * A final database sends a bare 4-digit year in `vintage` (`vintage="2025"`), read into
+ * `finalVintage`; the provisional database sends a date string
+ * (`vintage="October 17, 2026 as of  October 25, 2026"`), whose leading calendar date is read
+ * into `dataThrough` as `YYYY-MM-DD`. Linear in the body.
+ */
+export function parseDatasetInfo(body: string): ParsedDatasetInfo {
+  const tag = nextOpeningTag(body, 'dataset', 'word', 0);
+  if (!tag) return {};
+  const attrs = body.slice(tag.attrsStart, tag.tagEnd);
+  const label = decodeEntities(attr(attrs, 'label') ?? '').trim();
+  const vintage = decodeEntities(attr(attrs, 'vintage') ?? '').trim();
+  const info: ParsedDatasetInfo = label !== '' ? { label } : {};
+  if (vintage === '') return info;
+
+  const yearMatch = BARE_YEAR.exec(vintage);
+  if (yearMatch) {
+    info.finalVintage = Number(yearMatch[1]);
+    return info;
+  }
+
+  const dateMatch = LEADING_DATE.exec(vintage);
+  if (!dateMatch) return info;
+
+  const month = MONTHS.indexOf((dateMatch[1] ?? '').toLowerCase());
+  if (month === -1) return info;
+
+  const day = Number(dateMatch[2]);
+  const date = new Date(Date.UTC(Number(dateMatch[3]), month, day));
+  if (date.getUTCMonth() === month && date.getUTCDate() === day) {
+    info.dataThrough = date.toISOString().slice(0, 10);
+  }
+  return info;
+}
+
 /**
  * The last date of death a provisional response holds, as `YYYY-MM-DD`, or undefined when the
  * response names none.
@@ -264,34 +314,26 @@ const LEADING_DATE = /^([A-Za-z]+) +(\d{1,2}), *(\d{4})\b/;
  * The provisional database states it in its `<dataset>` element's vintage —
  * `vintage="October 17, 2026 as of  October 25, 2026"`, the first date the one deaths run
  * through, the second the day the data was drawn — and restates it in a "Deaths occurring
- * through …" caveat. The final databases send a bare year there (`vintage="2024"`), which is no
+ * through …" caveat. The final databases send a bare year there (`vintage="2025"`), which is no
  * date, so they read as undefined. So does a vintage that does not open with a real calendar
  * date: a guessed one would date a notice wrongly. Linear in the body.
  */
 export function parseDataThrough(body: string): string | undefined {
-  const tag = nextOpeningTag(body, 'dataset', 'word', 0);
-  if (!tag) return;
-  const vintage = decodeEntities(attr(body.slice(tag.attrsStart, tag.tagEnd), 'vintage') ?? '');
-  const match = LEADING_DATE.exec(vintage.trim());
-  if (!match) return;
-  const month = MONTHS.indexOf((match[1] ?? '').toLowerCase());
-  const day = Number(match[2]);
-  const date = new Date(Date.UTC(Number(match[3]), month, day));
-  if (month === -1 || date.getUTCMonth() !== month || date.getUTCDate() !== day) return;
-  return date.toISOString().slice(0, 10);
+  return parseDatasetInfo(body).dataThrough;
 }
 
 /**
  * A dimension cell's label, as the row will carry it: CDC's own text with surrounding
  * whitespace removed and nothing inside it touched.
  *
- * The trim is not cosmetic. Two databases pad one label — D158 and D157 render their last
- * year as `2024 ` where every other year on every database, D176's own 2024 included, comes
- * back bare. Left in place, `"2024 " !== "2024"` splits one year into two keys the moment a
- * caller lines a row from one database up against the same year from another, and nothing in
- * the output marks the cell as different from the bare label beside it. Whitespace at the edge
- * of a label carries no meaning, so it is dropped here rather than left for every consumer to
- * discover. Composite labels stay verbatim — `2025 (provisional)` keeps its interior space.
+ * The trim is not cosmetic. Two databases pad their latest year — D158 and D157 render their
+ * last year with a trailing space (e.g. `2025 `) where every other year on every database,
+ * D176's included, comes back bare. Left in place, `"2025 " !== "2025"` splits one year into
+ * two keys the moment a caller lines a row from one database up against the same year from
+ * another, and nothing in the output marks the cell as different from the bare label beside it.
+ * Whitespace at the edge of a label carries no meaning, so it is dropped here rather than left
+ * for every consumer to discover. Composite labels stay verbatim — `2025 (provisional)` keeps
+ * its interior space.
  */
 function dimensionLabel(raw: string | undefined): string {
   return decodeEntities(raw ?? '').trim();

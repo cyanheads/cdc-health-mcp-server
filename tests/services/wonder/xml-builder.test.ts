@@ -688,15 +688,25 @@ describe('buildRequestXml', () => {
       }
     });
 
-    it.each(WONDER_DATABASES)('never sends O_show_zeros or O_show_suppressed on %s', (db) => {
-      /**
-       * Unhiding the rows WONDER drops changes the result set materially and is deliberately
-       * not done — the hidden rows are disclosed through `messages` instead.
-       */
-      const present = names(buildRequestXml({ groupBy: ['year'], database: db }).xml);
-      expect(present).not.toContain('O_show_zeros');
-      expect(present).not.toContain('O_show_suppressed');
-    });
+    it.each(WONDER_DATABASES)(
+      'omits O_show_zeros and O_show_suppressed on %s by default and sends both when showHiddenRows is true',
+      (db) => {
+        const defaultXml = buildRequestXml({ groupBy: ['year'], database: db }).xml;
+        expect(names(defaultXml)).not.toContain('O_show_zeros');
+        expect(names(defaultXml)).not.toContain('O_show_suppressed');
+        expect(
+          buildRequestXml({ groupBy: ['year'], database: db, showHiddenRows: false }).xml,
+        ).toBe(defaultXml);
+
+        const unhiddenXml = buildRequestXml({
+          groupBy: ['year'],
+          database: db,
+          showHiddenRows: true,
+        }).xml;
+        expect(values(unhiddenXml, 'O_show_zeros')).toEqual(['true']);
+        expect(values(unhiddenXml, 'O_show_suppressed')).toEqual(['true']);
+      },
+    );
 
     it.each(WONDER_DATABASES)('submits %s’s whole scaffold, no more and no less', (db) => {
       /**

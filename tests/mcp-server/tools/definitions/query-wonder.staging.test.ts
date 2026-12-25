@@ -373,4 +373,48 @@ describe('cdc_query_wonder — staging the whole table on a canvas', () => {
     expect(error.message).toBe(cancellation.message);
     expect((await stagedTables()).map((table) => table.name)).toEqual([first]);
   });
+
+  it('stages month_start as DATE for SQL without adding it to inline cdc_query_wonder rows', async () => {
+    const labels = [
+      'May., 2026 (provisional and partial)',
+      'Feb., 2024',
+      'Feb., 2025',
+      'May, 2018',
+      'Not Stated',
+    ];
+    const extra = Array.from({ length: 100 }, (_, i) => `Jan., ${2000 + (i % 20)}`);
+    const body = `<page><data-table>${[...labels, ...extra]
+      .map(
+        (label, i) =>
+          `<r><c l="${label}"/><c v="${i + 1}"/><c v="Not Applicable"/><c v="Not Applicable"/><c v="Not Applicable"/></r>`,
+      )
+      .join('')}</data-table></page>`;
+
+    const result = await call({ group_by: ['month'] }, body);
+    const sc = structured(result);
+    const name = sc.stagedTable as string;
+
+    expect(result.isError).toBeFalsy();
+    expect(name).toMatch(STAGED_NAME);
+    // Inline cdc_query_wonder rows remain untouched — no month_start column inline.
+    expect(sc.rows[0]).not.toHaveProperty('month_start');
+    expect(sc.rows[0]?.month).toBe('May., 2026 (provisional and partial)');
+
+    const [table] = await stagedTables();
+    expect(table?.columns.slice(0, 2)).toEqual([
+      { name: 'month', type: 'VARCHAR', engineType: 'VARCHAR', nullable: true },
+      { name: 'month_start', type: 'DATE', engineType: 'DATE', nullable: true },
+    ]);
+
+    const queried = await select(
+      `SELECT month, month_start, day(last_day(month_start)) AS days FROM ${name} WHERE deaths <= 5 ORDER BY month_start`,
+    );
+    expect(queried).toEqual([
+      { month: 'May, 2018', month_start: '2018-05-01', days: '31' },
+      { month: 'Feb., 2024', month_start: '2024-02-01', days: '29' },
+      { month: 'Feb., 2025', month_start: '2025-02-01', days: '28' },
+      { month: 'May., 2026 (provisional and partial)', month_start: '2026-05-01', days: '31' },
+      { month: 'Not Stated', month_start: null, days: null },
+    ]);
+  });
 });

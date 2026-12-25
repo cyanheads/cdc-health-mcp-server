@@ -277,6 +277,60 @@ describe('caseNormalizedString', () => {
       expect(info).not.toHaveBeenCalled();
       expect(recorded).toEqual([]);
     });
+
+    it('still normalizes en dashes on uppercase ICD-10 ranges and rejects lowercase en-dash ranges', () => {
+      expect(queryWonder.input.parse({ cause_icd10: 'J00\u2013J98' }).cause_icd10).toBe('J00-J98');
+      expect(queryWonder.input.parse({ mcd_icd10: 'O00\u2013O9A' }).mcd_icd10).toBe('O00-O9A');
+      expect(queryWonder.input.safeParse({ cause_icd10: 'j00\u2013j98' }).success).toBe(false);
+      expect(queryWonder.input.safeParse({ cause_icd10: 'o00\u2013o9a' }).success).toBe(false);
+      expect(queryWonder.input.safeParse({ cause_icd10: 'ı21' }).success).toBe(false);
+      expect(queryWonder.input.safeParse({ cause_icd10: 'ſ00' }).success).toBe(false);
+      expect(queryWonder.input.safeParse({ cause_icd10: 'Ｉ21' }).success).toBe(false);
+      expect(info).not.toHaveBeenCalled();
+      expect(recorded).toEqual([]);
+    });
+
+    it('still treats blank database and whitespace-only cause strings as unset without telemetry', () => {
+      expect(queryWonder.input.parse({ database: '' }).database).toBe('underlying_1999_2020');
+      expect(queryWonder.input.parse({ database: '  \t ' }).database).toBe('underlying_1999_2020');
+      expect(queryWonder.input.parse({ cause_icd10: '  ' }).cause_icd10).toBe('');
+      expect(queryWonder.input.parse({ mcd_icd10: '\t' }).mcd_icd10).toBe('');
+      expect(info).not.toHaveBeenCalled();
+      expect(recorded).toEqual([]);
+    });
+  });
+
+  describe('en dashes and O00-O9A on queryWonder ICD-10 inputs', () => {
+    it('replaces en dashes before case folding and accepts O00-O9A in either case', () => {
+      expect(queryWonder.input.parse({ cause_icd10: 'J00\u2013J98' }).cause_icd10).toBe('J00-J98');
+      expect(queryWonder.input.parse({ mcd_icd10: 'O00-O9A' }).mcd_icd10).toBe('O00-O9A');
+      expect(queryWonder.input.parse({ cause_icd10: 'O00\u2013O9A' }).cause_icd10).toBe('O00-O9A');
+      expect(info).not.toHaveBeenCalled();
+      expect(recorded).toEqual([]);
+
+      expect(queryWonder.input.parse({ cause_icd10: 'j00\u2013j98' }).cause_icd10).toBe('J00-J98');
+      expect(queryWonder.input.parse({ cause_icd10: 'o00-o9a' }).cause_icd10).toBe('O00-O9A');
+      expect(queryWonder.input.parse({ mcd_icd10: 'o00\u2013o9a' }).mcd_icd10).toBe('O00-O9A');
+      expect(recorded).toHaveLength(3);
+    });
+
+    it('treats blank database and whitespace cause strings as unset with zero telemetry when normalization is on', () => {
+      expect(queryWonder.input.parse({ database: '' }).database).toBe('underlying_1999_2020');
+      expect(queryWonder.input.parse({ database: ' ' }).database).toBe('underlying_1999_2020');
+      expect(queryWonder.input.parse({ cause_icd10: ' ' }).cause_icd10).toBe('');
+      expect(queryWonder.input.parse({ mcd_icd10: ' ' }).mcd_icd10).toBe('');
+      expect(info).not.toHaveBeenCalled();
+      expect(recorded).toEqual([]);
+    });
+
+    it.each(['ı21', 'ſ00', 'Ｉ21', 'ı21\u2013ı22', 'O00-O9B', 'O9A'])(
+      'still rejects %j on cause_icd10',
+      (value) => {
+        expect(queryWonder.input.safeParse({ cause_icd10: value }).success).toBe(false);
+        expect(info).not.toHaveBeenCalled();
+        expect(recorded).toEqual([]);
+      },
+    );
   });
 
   it('reads the switch on each parse, not when the schema was built', () => {
@@ -304,6 +358,22 @@ describe('caseNormalizedString', () => {
       'stays linear on %s',
       (_name, kind, build) =>
         expectLinearDoublings(build, 320_000, (input) => schemas[kind].safeParse(input), 50),
+      0,
+    );
+
+    it.each<[string, (n: number) => string]>([
+      ['a long run of en dashes on cause_icd10', (n) => fill('\u2013', n)],
+      ['O00-O9A prefix with a long trailing run', (n) => `O00-O9${fill('A', n)}`],
+      ['a valid range with an en dash and long digit run', (n) => `j00\u2013j99.${fill('1', n)}`],
+    ])(
+      'stays linear on %s',
+      (_name, build) =>
+        expectLinearDoublings(
+          build,
+          320_000,
+          (input) => queryWonder.input.safeParse({ cause_icd10: input }),
+          50,
+        ),
       0,
     );
   });

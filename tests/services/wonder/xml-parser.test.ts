@@ -7,7 +7,12 @@
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { parseDataTable, parseDataThrough, parseMessages } from '@/services/wonder/xml-parser.js';
+import {
+  parseDatasetInfo,
+  parseDataTable,
+  parseDataThrough,
+  parseMessages,
+} from '@/services/wonder/xml-parser.js';
 import { expectLinearCost, expectLinearDoublings, fill } from '../../helpers/cpu-cost.js';
 
 /** A recorded WONDER response under `tests/fixtures/wonder`, unchanged. */
@@ -251,6 +256,42 @@ describe('parseMessages', () => {
   });
 });
 
+describe('parseDatasetInfo', () => {
+  it('reads label and 4-digit finalVintage from captured D158/D157 responses', () => {
+    expect(parseDatasetInfo(fixture('d158-by-year-2018-2025.response.xml'))).toEqual({
+      label: 'Underlying Cause of Death, 2018-2025, Single Race',
+      finalVintage: 2025,
+    });
+    expect(parseDatasetInfo(fixture('d157-by-year-2018-2025.response.xml'))).toEqual({
+      label: 'Multiple Cause of Death, 2018-2025, Single Race',
+      finalVintage: 2025,
+    });
+  });
+
+  it('reads label and dataThrough (without finalVintage) from captured provisional responses', () => {
+    expect(
+      parseDatasetInfo(fixture('d176-x72-ages-1-14-2026-month-unhidden.response.xml')),
+    ).toEqual({
+      label: 'Provisional Mortality Statistics, 2018 through Last Week',
+      dataThrough: '2026-12-12',
+    });
+  });
+
+  it('decodes entities and trims surrounding whitespace in label and vintage', () => {
+    expect(
+      parseDatasetInfo(
+        '<page><dataset label="  Deaths &amp; Causes  " vintage=" 2026 "></dataset></page>',
+      ),
+    ).toEqual({ label: 'Deaths & Causes', finalVintage: 2026 });
+    expect(parseDatasetInfo('<page><dataset label="" vintage="2026a"></dataset></page>')).toEqual(
+      {},
+    );
+    expect(
+      parseDatasetInfo('<page><datasets label="No" vintage="2026"></datasets></page>'),
+    ).toEqual({});
+  });
+});
+
 describe('parseDataThrough', () => {
   const dataset = (vintage: string) =>
     `<page><dataset code="D176" label="Provisional" vintage="${vintage}" totals="true">
@@ -379,6 +420,61 @@ describe('parseDataTable', () => {
       { age_group: '< 1 year', deaths: null },
       { age_group: '1-4', deaths: 5432 },
     ]);
+  });
+
+  it('trims the trailing space on 2025 in captured D158 and D157 responses and parses unhidden fixtures', () => {
+    const RATES = ['deaths', 'population', 'crude_rate', 'age_adjusted_rate'];
+    for (const file of [
+      'd158-by-year-2018-2025.response.xml',
+      'd157-by-year-2018-2025.response.xml',
+    ]) {
+      const body = fixture(file);
+      expect(body).toContain('l="2025 "');
+      const { rows } = parseDataTable(body, ['year', ...RATES], 1);
+      expect(rows).toHaveLength(8);
+      expect(rows.at(-1)).toMatchObject({
+        year: '2025',
+        deaths: 3096843,
+        population: 341784857,
+        crude_rate: 906.1,
+        age_adjusted_rate: 689.7,
+      });
+    }
+
+    const a82 = parseDataTable(
+      fixture('d158-a82-by-year-unhidden.response.xml'),
+      ['year', ...RATES],
+      1,
+    );
+    expect(a82.rows).toHaveLength(8);
+    expect(a82.rows.filter((r) => r.deaths === 0).map((r) => r.year)).toEqual([
+      '2020',
+      '2022',
+      '2023',
+    ]);
+    expect(a82.rows.filter((r) => r.deaths === null).map((r) => r.year)).toEqual([
+      '2018',
+      '2019',
+      '2021',
+      '2024',
+      '2025',
+    ]);
+    expect(a82.suppressedCount).toBe(15);
+
+    expect(
+      parseDataTable(
+        fixture('d158-icd-subchapter-unhidden.response.xml'),
+        ['icd_subchapter', ...RATES],
+        1,
+      ).rows,
+    ).toHaveLength(179);
+    expect(
+      parseDataTable(
+        fixture('d176-icd-subchapter-unhidden.response.xml'),
+        ['icd_subchapter', ...RATES],
+        1,
+      ).rows,
+    ).toHaveLength(180);
   });
 
   it('trims a padded dimension label so it keys the same as the bare one beside it', () => {
@@ -1019,6 +1115,19 @@ describe('element scans', () => {
     string,
     { columns: string[]; dimensionCount: number; expected: Record<string, number | string> }
   > = {
+    'd157-by-year-2018-2025.response.xml': {
+      columns: ['year', 'deaths', 'population', 'crude_rate', 'age_adjusted_rate'],
+      dimensionCount: 1,
+      expected: {
+        rows: 8,
+        caveats: 8,
+        cellNotes: 0,
+        suppressedCount: 0,
+        messages: 0,
+        length: 6916,
+        sha256: '425958183517a8b8675f845cfde197c077990a84a5521109d56450a105767b50',
+      },
+    },
     'd158-a82-2018-2024-both-hidden.response.xml': {
       columns: ['year', 'deaths', 'population', 'crude_rate', 'age_adjusted_rate'],
       dimensionCount: 1,
@@ -1045,6 +1154,32 @@ describe('element scans', () => {
         sha256: '90ea42745be021d85fd438d4e9362e98b29de9a9e0df7fc6b9f6171a3d9dedac',
       },
     },
+    'd158-a82-by-year-unhidden.response.xml': {
+      columns: ['year', 'deaths', 'population', 'crude_rate', 'age_adjusted_rate'],
+      dimensionCount: 1,
+      expected: {
+        rows: 8,
+        caveats: 10,
+        cellNotes: 15,
+        suppressedCount: 15,
+        messages: 0,
+        length: 7947,
+        sha256: '3a8db8bda425e87cb6a047ee30bc2db7cdc6a1ec6065561219a85fc8d4b5a9b1',
+      },
+    },
+    'd158-by-year-2018-2025.response.xml': {
+      columns: ['year', 'deaths', 'population', 'crude_rate', 'age_adjusted_rate'],
+      dimensionCount: 1,
+      expected: {
+        rows: 8,
+        caveats: 8,
+        cellNotes: 0,
+        suppressedCount: 0,
+        messages: 0,
+        length: 6917,
+        sha256: '7c321ffac84e6df39ec199f59f3b209c6321a6c70d2cee4f5deec3f5e21ad811',
+      },
+    },
     'd158-duplicate-race-group-by.response.xml': {
       columns: ['race', 'deaths', 'population', 'crude_rate'],
       dimensionCount: 1,
@@ -1058,6 +1193,32 @@ describe('element scans', () => {
         sha256: 'dc2675e3133c57cf1bb5e65da20225cb8eecdd451c81cb860456301aa0b46940',
       },
     },
+    'd158-icd-subchapter-unhidden.response.xml': {
+      columns: ['icd_subchapter', 'deaths', 'population', 'crude_rate', 'age_adjusted_rate'],
+      dimensionCount: 1,
+      expected: {
+        rows: 179,
+        caveats: 11,
+        cellNotes: 12,
+        suppressedCount: 12,
+        messages: 0,
+        length: 55031,
+        sha256: 'be6e5168c569d278f26f5dc9b9e49189e8384ce33425f26565cfc749e5e9f71a',
+      },
+    },
+    'd158-leading-causes-narrow-unhidden.response.xml': {
+      columns: ['leading_causes', 'deaths', 'population', 'crude_rate', 'age_adjusted_rate'],
+      dimensionCount: 1,
+      expected: {
+        rows: 3,
+        caveats: 7,
+        cellNotes: 0,
+        suppressedCount: 0,
+        messages: 1,
+        length: 6531,
+        sha256: 'eee2d0b7bbd5752a72c5a8c6be8d155c8b8e9f7b7c0afbb3f2e867784f088081',
+      },
+    },
     'd158-race-age-c00-2024.response.xml': {
       columns: ['race', 'age_group', 'deaths', 'population', 'crude_rate'],
       dimensionCount: 2,
@@ -1069,6 +1230,19 @@ describe('element scans', () => {
         messages: 3,
         length: 5939,
         sha256: '3d321b1bbcbe70ef56d704bb3fb9bada727f6104fc8a2fcba4a371e1b8135d41',
+      },
+    },
+    'd158-year-2026-error.response.xml': {
+      columns: ['year', 'deaths', 'population', 'crude_rate', 'age_adjusted_rate'],
+      dimensionCount: 1,
+      expected: {
+        rows: 0,
+        caveats: 0,
+        cellNotes: 0,
+        suppressedCount: 0,
+        messages: 1,
+        length: 171,
+        sha256: '16c1a284098b9ff31e555cadb08fe17d2c89aa3300378b7c40ee4741f0dca3ad',
       },
     },
     'd176-2025-2026-partial-year.response.xml': {
@@ -1330,6 +1504,32 @@ describe('element scans', () => {
         messages: 0,
         length: 5761,
         sha256: '046cd189641acee1c30d6f22d0f4ed492056fd6deaeb0e39b8f1f7c054b87f8b',
+      },
+    },
+    'd176-icd-subchapter-unhidden.response.xml': {
+      columns: ['icd_subchapter', 'deaths', 'population', 'crude_rate', 'age_adjusted_rate'],
+      dimensionCount: 1,
+      expected: {
+        rows: 180,
+        caveats: 14,
+        cellNotes: 12,
+        suppressedCount: 12,
+        messages: 0,
+        length: 57653,
+        sha256: '62bdc90ed28d6a0f799a1733aa4f40dc692085eba2cc6e7d1ba4ef13fe85a48e',
+      },
+    },
+    'd176-x72-ages-1-14-2026-month-unhidden.response.xml': {
+      columns: ['month', 'deaths', 'population', 'crude_rate', 'age_adjusted_rate'],
+      dimensionCount: 1,
+      expected: {
+        rows: 12,
+        caveats: 11,
+        cellNotes: 42,
+        suppressedCount: 6,
+        messages: 0,
+        length: 8333,
+        sha256: 'd11608c5f43ca29bbb801950836bed6a1db365d0387c9c30df51f78c0155455b',
       },
     },
     'd176-month-2026.response.xml': {

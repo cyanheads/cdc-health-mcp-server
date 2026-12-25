@@ -7,6 +7,11 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
+  blankAsEmpty,
+  blankAsUndefined,
+  blankListAsUndefined,
+} from '@/mcp-server/schemas/blank-as-unset.js';
+import {
   caseNormalizedString,
   normalizeInputCase,
 } from '@/mcp-server/schemas/case-normalized-string.js';
@@ -17,18 +22,21 @@ import {
   hiddenRowsKind,
   isSuppressedToken,
   reachesLagWithheldCause,
+  rewriteChapterRange,
   WONDER_AGE_GROUPS,
   WONDER_CAUSE_GROUPINGS,
   WONDER_DATABASE_SPECS,
   WONDER_DATABASES,
   WONDER_DEFAULT_DATABASE,
+  WONDER_FIRST_YEAR,
   WONDER_GROUP_BY,
   WONDER_LAG_WINDOW_DAYS,
   WONDER_LAG_WITHHELD_CAUSE,
   WONDER_LAG_WITHHELD_SUBCHAPTER_CODE,
   WONDER_MAX_TABLE_ROWS,
-  WONDER_YEAR_BOUNDS,
+  type WonderCauseFinder,
   type WonderCellNote,
+  type WonderChapterRewrite,
   type WonderDatabaseSpec,
   type WonderGroupBy,
   type WonderQueryOptions,
@@ -36,18 +44,21 @@ import {
   type WonderRow,
   wonderDatabaseSpec,
   wonderDatabaseSpecById,
+  wonderYearSpan,
 } from '@/services/wonder/types.js';
 import { getWonderService } from '@/services/wonder/wonder-service.js';
 import { escapeTableCell, markdownCodeSpan } from '@/utils/markdown.js';
 
 /**
- * An ICD-10 code or range, e.g. "I21", "X40-X49", "V01-Y89". Shared by cause_icd10 and
+ * An ICD-10 code or range, e.g. "I21", "X40-X49", "V01-Y89", plus the ICD-10-CM pregnancy
+ * chapter literal "O00-O9A" (rewritten to "O00-O99" in the handler). Shared by cause_icd10 and
  * mcd_icd10, whose descriptions say they take the same form — one pattern keeps that true. The
  * pattern checks spelling only: WONDER accepts a range only when it is a node of its own ICD-10
- * tree (a chapter or a block), and rejects any other span as an invalid code. ICD-10 codes ignore
- * case, so a lowercase letter is uppercased before the check rather than rejected.
+ * tree (a chapter or a block), and rejects any other span as an invalid code. Unicode en dashes
+ * are normalized to `-` unconditionally before case folding, and ASCII letters are uppercased
+ * before the check when `CDC_NORMALIZE_INPUT_CASE` is on.
  */
-const ICD10_CODE_OR_RANGE = /^[A-Z][0-9]{2}(\.[0-9]+)?(-[A-Z][0-9]{2}(\.[0-9]+)?)?$/;
+const ICD10_CODE_OR_RANGE = /^(?:O00-O9A|[A-Z][0-9]{2}(\.[0-9]+)?(-[A-Z][0-9]{2}(\.[0-9]+)?)?)$/;
 
 const DATABASE_BY_CODE = new Map(
   WONDER_DATABASES.map((database) => [WONDER_DATABASE_SPECS[database].id, database]),
@@ -55,6 +66,7 @@ const DATABASE_BY_CODE = new Map(
 
 function normalizeDatabase(value: unknown): unknown {
   if (typeof value !== 'string') return value;
+  if (value.trim() === '') return undefined;
   return normalizeInputCase(value, { definition: 'cdc_query_wonder', field: 'database' }, (sent) =>
     DATABASE_BY_CODE.get(sent.toUpperCase()),
   );
@@ -69,13 +81,14 @@ function normalizeDatabase(value: unknown): unknown {
 const MAX_ICD10_CODES = 50;
 
 /**
- * One cause filter: `''` (every cause), the withheld-cause marker in either the chapter or the
- * sub-chapter form a cause row carries, an ICD-10 code or tree-node range, or a list of the last
- * two matched as a union. An empty list filters nothing, so it reads as omitted, as
- * `age_groups: []` does; a `''` inside a list stays rejected, since "every cause" beside a code
- * has no single reading. The single-value branches sit flat in the top-level union — a nested
- * union emits an `anyOf` branch with no `type`, which some clients reject. The list entry carries
- * the code under a short description of its own: the long one already reads on the single value.
+ * One cause filter: `''` (or whitespace-only, every cause), the withheld-cause marker in either
+ * the chapter or the sub-chapter form a cause row carries, an ICD-10 code or tree-node range, or
+ * a list of the last two matched as a union. An empty list filters nothing, so it reads as
+ * omitted, as `age_groups: []` does; a blank string inside a list stays rejected, since "every
+ * cause" beside a code has no single reading. The single-value branches sit flat in the
+ * top-level union — a nested union emits an `anyOf` branch with no `type`, which some clients
+ * reject. The list entry carries the code under a short description of its own: the long one
+ * already reads on the single value.
  */
 const icd10Filter = (field: 'cause_icd10' | 'mcd_icd10', codeDescription: string) => {
   const code = caseNormalizedString({
@@ -84,10 +97,11 @@ const icd10Filter = (field: 'cause_icd10' | 'mcd_icd10', codeDescription: string
     field,
     letterCase: 'upper',
     pattern: ICD10_CODE_OR_RANGE,
+    preNormalize: (value) => value.replaceAll('\u2013', '-'),
   }).describe(codeDescription);
   const marker = z.literal([WONDER_LAG_WITHHELD_CAUSE, WONDER_LAG_WITHHELD_SUBCHAPTER_CODE]);
   return z.union([
-    z.literal(''),
+    blankAsEmpty(),
     marker,
     code,
     z
@@ -103,17 +117,50 @@ const icd10Filter = (field: 'cause_icd10' | 'mcd_icd10', codeDescription: string
   ]);
 };
 
+type ChapterRewriteRecord = WonderChapterRewrite & { sent: string };
+
 /**
- * Normalize a cause filter to a deduplicated list; empty when the filter is absent, `''`, or
- * `[]`. The withheld-cause marker's sub-chapter form becomes the chapter form, the only one
- * WONDER is known to accept as a finder value.
+ * Normalize a cause filter to a deduplicated list of WONDER finder values, rewriting published
+ * ICD-10 chapter ranges (and the four UCD→MCD chapter pairs) before deduplicating so a rewrite
+ * that collides with an already-listed node collapses to one entry. Empty when the filter is
+ * absent, `''`, or `[]`. The withheld-cause marker's sub-chapter form becomes the chapter form,
+ * the only one WONDER is known to accept as a finder value.
  */
-function causeCodes(value: string | string[] | undefined): string[] {
-  if (value === undefined || value === '') return [];
-  const codes = (Array.isArray(value) ? value : [value]).map((code) =>
-    code === WONDER_LAG_WITHHELD_SUBCHAPTER_CODE ? WONDER_LAG_WITHHELD_CAUSE : code,
+function causeCodes(
+  value: string | string[] | undefined,
+  finder: WonderCauseFinder,
+): { codes: string[]; rewrites: ChapterRewriteRecord[] } {
+  if (value === undefined || value === '') return { codes: [], rewrites: [] };
+  const raw = Array.isArray(value) ? value : [value];
+  const codes = new Set<string>();
+  const rewrites = new Map<string, ChapterRewriteRecord>();
+
+  for (const entry of raw) {
+    if (entry === WONDER_LAG_WITHHELD_SUBCHAPTER_CODE) {
+      codes.add(WONDER_LAG_WITHHELD_CAUSE);
+      continue;
+    }
+    const rewrite = rewriteChapterRange(entry, finder);
+    if (rewrite && !rewrites.has(entry)) {
+      rewrites.set(entry, { sent: entry, ...rewrite });
+    }
+    codes.add(rewrite?.target ?? entry);
+  }
+
+  return { codes: [...codes], rewrites: [...rewrites.values()] };
+}
+
+/** Render one cause filter's chapter-range rewrites for the response notice. */
+function formatChapterRewriteNotice(
+  field: 'cause_icd10' | 'mcd_icd10',
+  rewrites: readonly ChapterRewriteRecord[],
+): string {
+  const items = rewrites.map(({ sent, target, widenedCodes }) =>
+    widenedCodes
+      ? `${sent} → ${target} (widens to WONDER's multiple-cause chapter node, adding postprocedural ${widenedCodes})`
+      : `${sent} → ${target}`,
   );
-  return [...new Set(codes)];
+  return `${field} rewritten to match WONDER's ICD-10 chapter ${rewrites.length === 1 ? 'node' : 'nodes'}: ${items.join(', ')}.`;
 }
 
 /**
@@ -245,6 +292,8 @@ interface ProvisionalLagInput {
   mcdCauses: readonly string[];
   /** True when `group_by` holds `month`. */
   monthGrouped: boolean;
+  /** True when the caller opted into returning zero-death and suppressed strata. */
+  showHiddenRows: boolean;
   /** The years the query asked for: `year_range`, or every year the database holds. */
   years: { from: number; to: number };
 }
@@ -277,6 +326,7 @@ function provisionalLagNotices({
   lastYear,
   mcdCauses,
   monthGrouped,
+  showHiddenRows,
   years,
 }: ProvisionalLagInput): { notices: string[]; withheldPeriod?: string } {
   const through = dataThrough ? new Date(`${dataThrough}T00:00:00Z`) : undefined;
@@ -313,8 +363,12 @@ function provisionalLagNotices({
     const shortfall = filterReaches
       ? `the cause filter here misses them and its counts and rates for ${period} run low`
       : `the ${causeGroupings.join(' and ')} rows for those causes miss them and their counts and rates for ${period} run low — the withheld deaths fill a row of their own by ICD chapter or sub-chapter, and a ranking across causes places those causes lower than their full count would`;
+    const unhiddenZeroWarning =
+      showHiddenRows && !causeGroupings.includes('leading_causes')
+        ? ` With show_hidden_rows enabled, strata covering time ${withheldPeriod} return 0 deaths rather than "Suppressed" while their cause is withheld — a 0 there means withheld or none, not confirmed zero deaths.`
+        : '';
     notices.push(
-      `CDC withholds the cause of external-cause (V01-Y89), sudden-death (R95, R96) and drug-poisoning (T36-T50) deaths ${window} counting them under "${WONDER_LAG_WITHHELD_CAUSE}" until their cause is released, so ${shortfall}. Query cause_icd10 "${WONDER_LAG_WITHHELD_CAUSE}" on this database for the count withheld across all three: it spans every withheld cause at once, so it bounds what any one filter or cause row is missing and is never added to that filter's or row's count.`,
+      `CDC withholds the cause of external-cause (V01-Y89), sudden-death (R95, R96) and drug-poisoning (T36-T50) deaths ${window} counting them under "${WONDER_LAG_WITHHELD_CAUSE}" until their cause is released, so ${shortfall}. Query cause_icd10 "${WONDER_LAG_WITHHELD_CAUSE}" on this database for the count withheld across all three: it spans every withheld cause at once, so it bounds what any one filter or cause row is missing and is never added to that filter's or row's count.${unhiddenZeroWarning}`,
     );
     return { notices, withheldPeriod };
   }
@@ -337,7 +391,7 @@ function tallyOtherTokens(cellNotes: WonderCellNote[], database: WonderDatabaseS
 }
 
 export const queryWonder = tool('cdc_query_wonder', {
-  description: `Query CDC WONDER for national US mortality statistics — deaths, population, and crude and age-adjusted death rates with their 95% confidence intervals — from one of five mortality databases, final and provisional, underlying-cause and multiple-cause, together covering ${WONDER_YEAR_BOUNDS.first} through the current year. Break results out by year, month, age group, sex, race, Hispanic origin, or underlying cause of death — ICD-10 chapter or sub-chapter, CDC's 113-cause list, its 15 leading causes, or injury intent — and filter by ICD-10 cause of death, sex, age group, or year range; on a multiple-cause database, mcd_icd10 matches a cause listed anywhere on the death certificate rather than only the one certified as underlying. WONDER is a separate CDC system from the Socrata datasets the other cdc_* tools query. Data is national only — sub-national (state/county) breakdowns are not available through the API (CDC vital-statistics policy). Where this server stages tables (cdc_dataframe_query is listed), a first page that leaves rows past it also stages the whole table, which cdc_dataframe_query ranks, compares, or pages with SQL without another WONDER request. CDC rejects requests made less than 15 seconds apart across all five databases, so calls are spaced automatically: calls made while another is running wait their turn and run one after another, each queued call adding about 16 seconds plus its own query time before it returns. A request WONDER has not finished answering within 20 seconds fails as a retryable upstream_error, so one call queued behind another returns within about 56 seconds.`,
+  description: `Query CDC WONDER for national US mortality statistics — deaths, population, and crude and age-adjusted death rates with their 95% confidence intervals — from one of five mortality databases, final and provisional, underlying-cause and multiple-cause, together covering ${WONDER_FIRST_YEAR} through the current year. Break results out by year, month, age group, sex, race, Hispanic origin, or underlying cause of death — ICD-10 chapter or sub-chapter, CDC's 113-cause list, its 15 leading causes, or injury intent — and filter by ICD-10 cause of death, sex, age group, or year range; on a multiple-cause database, mcd_icd10 matches a cause listed anywhere on the death certificate rather than only the one certified as underlying. WONDER is a separate CDC system from the Socrata datasets the other cdc_* tools query. Data is national only — sub-national (state/county) breakdowns are not available through the API (CDC vital-statistics policy). Where this server stages tables (cdc_dataframe_query is listed), a first page that leaves rows past it also stages the whole table, which cdc_dataframe_query ranks, compares, or pages with SQL without another WONDER request. CDC rejects requests made less than 15 seconds apart across all five databases, so calls are spaced automatically: calls made while another is running wait their turn and run one after another, each queued call adding about 16 seconds plus its own query time before it returns. A request WONDER has not finished answering within 20 seconds fails as a retryable upstream_error, so one call queued behind another returns within about 56 seconds.`,
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -376,19 +430,16 @@ export const queryWonder = tool('cdc_query_wonder', {
     database: z
       .preprocess(normalizeDatabase, z.enum(WONDER_DATABASES).default(WONDER_DEFAULT_DATABASE))
       .describe(
-        'Which WONDER mortality database to query. "underlying_1999_2020" (D76) is final data for 1999–2020 and the default. "provisional" (D176) runs 2018 through the current year, updated weekly; its latest year is partial — deaths only through the data-through date the response names, against a full-year population — so its counts and rates read low next to a finished year, and a notice says so whenever the years queried include it. "underlying_2018_2024" (D158) is settled data for 2018–2024. "multiple_1999_2020" (D77) and "multiple_2018_2024" (D157) record every cause listed on the death certificate; without an mcd_icd10 filter they return the same figures as the underlying-cause database for the same era, so pick one only to use that filter. The two 1999–2020 databases report race in CDC\'s four bridged groups and the other three in six single-race groups, so figures broken out by race are not comparable between the two families.',
+        'Which WONDER mortality database to query. "underlying_1999_2020" (D76) is final data for 1999–2020 and the default. "provisional" (D176) runs 2018 through the current year, updated weekly; its latest year is partial — deaths only through the data-through date the response names, against a full-year population — so its counts and rates read low next to a finished year, and a notice says so whenever the years queried include it. "underlying_2018_2024" (D158) is settled data for 2018 through the latest final year. "multiple_1999_2020" (D77) and "multiple_2018_2024" (D157) record every cause listed on the death certificate; without an mcd_icd10 filter they return the same figures as the underlying-cause database for the same era, so pick one only to use that filter. The two 1999–2020 databases report race in CDC\'s four bridged groups and the other three in six single-race groups, so figures broken out by race are not comparable between the two families.',
       ),
-    group_by: z
-      .array(z.enum(WONDER_GROUP_BY))
-      .min(1)
-      .max(4)
-      .default(['year'])
-      .describe(
-        `Dimensions to break results out by (1–4, each at most once), in output-column order — e.g. ["year"], ["year","sex"], ["icd_chapter","year"]. Results are always national. "race" resolves to whichever race vocabulary the selected database uses — four bridged groups (Asian and Pacific Islander combined) on the 1999–2020 databases, six single-race categories on the others, one of them "More than one race" — so a race series from one family cannot be spliced onto one from the other. "hispanic_origin" splits Hispanic or Latino, Not Hispanic or Latino, and Not Stated. "month" groups by calendar month (labels such as "Jan., 2019") and returns deaths only: CDC publishes no monthly population, so population and both rates are "Not Applicable". The rest group by underlying cause: "icd_chapter" and "icd_subchapter" by node of CDC's ICD-10 tree, each row carrying the node's code range as cause_code (e.g. "C00-D48"; the sub-chapter's when both are grouped, null where CDC sent none), which cause_icd10 takes as it stands; "cause_113" by CDC's 113-cause list, each row carrying cause_level, its depth in that nested list (1 for a top-level cause) — a deeper cause is already counted in the one containing it, so deaths do not sum across levels; "leading_causes" by the 15 leading causes, ranked by deaths, and only on its own — CDC refuses it beside any other dimension, though the filters still apply; "injury_intent" by intent (unintentional, suicide, homicide, undetermined, legal intervention, or no injury). The most values the listed dimensions can take, multiplied, must be ${count(WONDER_MAX_TABLE_ROWS)} or fewer — e.g. icd_subchapter (177) × year (22 on the 1999–2020 databases) × sex (2) fits, and adding age_group (12) does not — or the call is refused before any request, since WONDER takes longer than the request deadline to answer a larger table. year beside month, and icd_chapter beside icd_subchapter, add nothing to the product, since each month names its year and each sub-chapter sits inside one chapter.`,
-      ),
+    group_by: blankListAsUndefined(
+      z.array(z.enum(WONDER_GROUP_BY)).min(1).max(4).default(['year']),
+    ).describe(
+      `Dimensions to break results out by (1–4, each at most once), in output-column order — e.g. ["year"], ["year","sex"], ["icd_chapter","year"]. Results are always national. "race" resolves to whichever race vocabulary the selected database uses — four bridged groups (Asian and Pacific Islander combined) on the 1999–2020 databases, six single-race categories on the others, one of them "More than one race" — so a race series from one family cannot be spliced onto one from the other. "hispanic_origin" splits Hispanic or Latino, Not Hispanic or Latino, and Not Stated. "month" groups by calendar month (labels such as "Jan., 2019") and returns deaths only: CDC publishes no monthly population, so population and both rates are "Not Applicable". The rest group by underlying cause: "icd_chapter" and "icd_subchapter" by node of CDC's ICD-10 tree, each row carrying the node's code range as cause_code (e.g. "C00-D48"; the sub-chapter's when both are grouped, null where CDC sent none), which cause_icd10 takes as it stands; "cause_113" by CDC's 113-cause list, each row carrying cause_level, its depth in that nested list (1 for a top-level cause) — a deeper cause is already counted in the one containing it, so deaths do not sum across levels; "leading_causes" by the 15 leading causes, ranked by deaths, and only on its own — CDC refuses it beside any other dimension, though the filters still apply; "injury_intent" by intent (unintentional, suicide, homicide, undetermined, legal intervention, or no injury). The most values the listed dimensions can take, multiplied, must be ${count(WONDER_MAX_TABLE_ROWS)} or fewer — e.g. icd_subchapter (177) × year (22 on the 1999–2020 databases) × sex (2) fits, and adding age_group (12) does not — or the call is refused before any request, since WONDER takes longer than the request deadline to answer a larger table. year beside month, and icd_chapter beside icd_subchapter, add nothing to the product, since each month names its year and each sub-chapter sits inside one chapter.`,
+    ),
     cause_icd10: icd10Filter(
       'cause_icd10',
-      'ICD-10 underlying-cause code or range. WONDER takes a node of its ICD-10 tree — a chapter such as "A00-B99" (infectious) or "V01-Y89" (external causes), a block such as "X40-X49" (accidental poisoning) or "C00-C97" (malignant neoplasms), or a single code such as "I21" — and rejects any other span, e.g. "X40-X44", naming it in the error. List the codes (or blocks) to cover a span that is not a tree node.',
+      'ICD-10 underlying-cause code or range. WONDER takes a node of its ICD-10 tree — a chapter such as "A00-B99" (infectious) or "V01-Y89" (external causes), a block such as "X40-X49" (accidental poisoning) or "C00-C97" (malignant neoplasms), or a single code such as "I21" — and rejects any other span, e.g. "X40-X44", naming it in the error. Published ICD-10 chapter ranges (e.g. "J00-J99", "O00-O9A") and en dashes are rewritten to WONDER\'s matching chapter node and noted in the response. List the codes (or blocks) to cover a span that is not a tree node.',
     )
       .optional()
       .describe(
@@ -402,31 +453,26 @@ export const queryWonder = tool('cdc_query_wonder', {
       .describe(
         `Filter to deaths with any of these ICD-10 codes recorded anywhere on the death certificate, whether or not it was the underlying cause — e.g. "died with a respiratory condition listed", a population no underlying-cause query can produce. Takes one code or range, or a list of them, e.g. opioid involvement as ["T40.0","T40.1","T40.2","T40.3","T40.4","T40.6"]. Valid only when database is "multiple_1999_2020", "multiple_2018_2024", or "provisional"; the other databases record only the underlying cause and reject it. "${WONDER_LAG_WITHHELD_CAUSE}", the withheld-cause marker described under cause_icd10, is offered here too but only by "provisional", where the 24-week withholding also covers drug poisoning (T36-T50) as a listed cause. Combines with cause_icd10, which keeps meaning the underlying cause: a death must match both filters. Omit for all causes.`,
       ),
-    sex: z.enum(['all', 'male', 'female']).default('all').describe('Filter by sex.'),
-    age_groups: z
-      .array(z.enum(WONDER_AGE_GROUPS))
-      .optional()
-      .describe(
-        'Restrict to deaths in any of the listed age groups — e.g. ["25-34","35-44"] covers both; a repeated group counts once. "1" is the under-1-year group. "NS" is the group CDC puts a death in when the age was not recorded; it is not covered by any of the ten-year groups, so a filter listing all eleven of those still leaves those deaths out and returns fewer deaths than the same query unfiltered. CDC refuses "NS" beside only some of the other groups: list it on its own to count those deaths, or list all twelve values — the same as omitting age_groups — to include them. Omit for all ages, which includes them.',
-      ),
+    sex: blankAsUndefined(z.enum(['all', 'male', 'female']).default('all')).describe(
+      'Filter by sex.',
+    ),
+    age_groups: blankListAsUndefined(z.array(z.enum(WONDER_AGE_GROUPS)).optional()).describe(
+      'Restrict to deaths in any of the listed age groups — e.g. ["25-34","35-44"] covers both; a repeated group counts once. "1" is the under-1-year group. "NS" is the group CDC puts a death in when the age was not recorded; it is not covered by any of the ten-year groups, so a filter listing all eleven of those still leaves those deaths out and returns fewer deaths than the same query unfiltered. CDC refuses "NS" beside only some of the other groups: list it on its own to count those deaths, or list all twelve values — the same as omitting age_groups — to include them. Omit for all ages, which includes them.',
+    ),
     year_range: z
       .object({
-        from: z
-          .number()
-          .int()
-          .min(WONDER_YEAR_BOUNDS.first)
-          .max(WONDER_YEAR_BOUNDS.last)
-          .describe('First year of the range.'),
-        to: z
-          .number()
-          .int()
-          .min(WONDER_YEAR_BOUNDS.first)
-          .max(WONDER_YEAR_BOUNDS.last)
-          .describe('Last year of the range.'),
+        from: z.number().int().min(WONDER_FIRST_YEAR).describe('First year of the range.'),
+        to: z.number().int().min(WONDER_FIRST_YEAR).describe('Last year of the range.'),
       })
       .optional()
       .describe(
-        "Inclusive year range; from must not be later than to. Its bounds span every database; the selected one holds a narrower span, and a range outside it is rejected with that database's span named. Omit for all years the database holds.",
+        "Inclusive year range; from must not be later than to. Each database holds its own span, and a range outside it is rejected with that database's span named. Omit for all years the database holds.",
+      ),
+    show_hidden_rows: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Include strata with zero deaths and strata with suppressed counts (1–9 deaths) instead of letting CDC omit them. Suppressed rows carry null deaths with "Suppressed" in cellNotes — their counts stay withheld — while zero-death rows carry 0. Useful when separating true zeros from suppressed strata on a rare cause. A cause filter still limits rows to its own subtree. Has no effect with leading_causes, for which WONDER never returns zero or suppressed rows. On "provisional", strata inside the 24-week withheld-cause window return 0 rather than "Suppressed", so 0 there means withheld or none rather than confirmed zero deaths.',
       ),
     limit: z
       .number()
@@ -502,7 +548,7 @@ export const queryWonder = tool('cdc_query_wonder', {
       .string()
       .optional()
       .describe(
-        `Name of the table holding all totalCount rows for SQL with cdc_dataframe_query — e.g. "wonder_k3x9q2m7ab" — in CDC's row order, with the columns of rows followed by a <measure>_status column per measure holding the token CDC returned in place of the value (null where the value is a number). Present when this call staged the table, which is dropped an hour after the last query that read it, or earlier, earliest-expiring first, once ${MAX_STAGED_TABLES} are staged.`,
+        `Name of the table holding all totalCount rows for SQL with cdc_dataframe_query — e.g. "wonder_k3x9q2m7ab" — in CDC's row order, with the columns of rows (plus a month_start DATE column right after month on month-grouped tables) followed by a <measure>_status column per measure holding the token CDC returned in place of the value (null where the value is a number). Present when this call staged the table, which is dropped an hour after the last query that read it, or earlier, earliest-expiring first, once ${MAX_STAGED_TABLES} are staged.`,
       ),
   }),
 
@@ -546,6 +592,7 @@ export const queryWonder = tool('cdc_query_wonder', {
 
   async handler(input, ctx) {
     const spec = wonderDatabaseSpec(input.database);
+    const span = wonderYearSpan(input.database);
 
     /**
      * Normalized once, before anything reads them: the checks below, the service options (and
@@ -553,8 +600,8 @@ export const queryWonder = tool('cdc_query_wonder', {
      * and age groups are unions, so dropping a repeat loses nothing — and a repeated age group
      * would otherwise read as two, keeping an age-adjusted rate that one group cannot support.
      */
-    const causes = causeCodes(input.cause_icd10);
-    const mcdCauses = causeCodes(input.mcd_icd10);
+    const { codes: causes, rewrites: causeRewrites } = causeCodes(input.cause_icd10, 'underlying');
+    const { codes: mcdCauses, rewrites: mcdRewrites } = causeCodes(input.mcd_icd10, 'multiple');
     const ageGroups = input.age_groups && [...new Set(input.age_groups)];
 
     /**
@@ -586,11 +633,15 @@ export const queryWonder = tool('cdc_query_wonder', {
     }
     if (
       input.year_range &&
-      (input.year_range.from < spec.firstYear || input.year_range.to > spec.lastYear)
+      (input.year_range.from < span.firstYear || input.year_range.to > span.maxRequestedYear)
     ) {
+      const spanLabel =
+        spec.spanKind === 'final_rolling'
+          ? `${span.firstYear} through the latest final year`
+          : `${span.firstYear}–${span.maxRequestedYear}`;
       throw ctx.fail(
         'invalid_query',
-        `${spec.id} (${spec.title}) holds ${spec.firstYear}–${spec.lastYear}; year_range ${input.year_range.from}–${input.year_range.to} falls outside it. Narrow the range or select a database whose span covers those years.`,
+        `${spec.id} (${spec.title}) holds ${spanLabel}; year_range ${input.year_range.from}–${input.year_range.to} falls outside it. Narrow the range or select a database whose span covers those years.`,
       );
     }
     if (
@@ -633,6 +684,7 @@ export const queryWonder = tool('cdc_query_wonder', {
       sex: input.sex,
       ...(ageGroups ? { ageGroups } : {}),
       ...(input.year_range ? { yearRange: input.year_range } : {}),
+      ...(input.show_hidden_rows ? { showHiddenRows: true } : {}),
     };
 
     /**
@@ -673,9 +725,9 @@ export const queryWonder = tool('cdc_query_wonder', {
       ageGroups?.length ? `ages ${ageGroups.join(',')}` : undefined,
       input.year_range ? `years ${input.year_range.from}–${input.year_range.to}` : undefined,
     ].filter(Boolean);
-    const effectiveQuery = `${spec.id} — ${spec.title} · grouped by ${input.group_by.join(', ')}${
+    const effectiveQuery = `${spec.id} — ${result.databaseTitle} · grouped by ${input.group_by.join(', ')}${
       filters.length ? ` · filtered by ${filters.join(', ')}` : ''
-    }`;
+    }${input.show_hidden_rows ? ' · show_hidden_rows=true' : ''}`;
     ctx.enrich({ effectiveQuery });
 
     /**
@@ -749,16 +801,21 @@ export const queryWonder = tool('cdc_query_wonder', {
     });
     const zeroDeathsOnly =
       hiddenRows.length > 0 && hiddenRows.every(({ kind }) => kind === 'zero_deaths');
+    const dataThroughYear = result.dataThrough ? Number(result.dataThrough.slice(0, 4)) : undefined;
     const provisionalLag =
       input.database === 'provisional'
         ? provisionalLagNotices({
             causeGroupings: input.group_by.filter((dim) => WONDER_CAUSE_GROUPINGS.has(dim)),
             causes,
             dataThrough: result.dataThrough,
-            lastYear: spec.lastYear,
+            lastYear: span.latestAvailableYear,
             mcdCauses,
             monthGrouped: input.group_by.includes('month'),
-            years: input.year_range ?? { from: spec.firstYear, to: spec.lastYear },
+            showHiddenRows: input.show_hidden_rows,
+            years: input.year_range ?? {
+              from: span.firstYear,
+              to: Math.max(span.latestAvailableYear, dataThroughYear ?? span.latestAvailableYear),
+            },
           })
         : undefined;
     const withheldPeriod = provisionalLag?.withheldPeriod;
@@ -826,12 +883,21 @@ export const queryWonder = tool('cdc_query_wonder', {
       const zeroOnlyReading = zeroDuringLag
         ? `${zeroDuringLag} Any other withheld stratum recorded zero deaths; population summed from rows leaves the withheld strata out.`
         : 'Each withheld stratum recorded zero deaths, so a stratum you expected and do not see had none and deaths summed from rows are complete; population summed from rows leaves those strata out.';
+      const unhideHint = input.group_by.includes('leading_causes')
+        ? '; WONDER never returns zero-death or suppressed rows for leading_causes'
+        : input.show_hidden_rows
+          ? ''
+          : '; pass show_hidden_rows: true to return them';
       notices.push(
-        `CDC withheld whole rows from this table — ${hiddenRows.map(({ message }) => message).join(' ')} (that is CDC's own wording, aimed at its web form; this tool has no input that unhides them). ${
+        `CDC withheld whole rows from this table — ${hiddenRows.map(({ message }) => message).join(' ')} (that is CDC's own wording, aimed at its web form${unhideHint}). ${
           zeroDeathsOnly
             ? zeroOnlyReading
             : 'The withheld rows are absent from rows with nothing marking the gap, so a stratum you expected and do not see may have been dropped rather than unobserved; treat counts, rankings, and completeness claims drawn from rows as partial.'
         }`,
+      );
+    } else if (input.show_hidden_rows && input.group_by.includes('leading_causes')) {
+      notices.push(
+        'show_hidden_rows: true has no effect when grouping by leading_causes — WONDER never returns zero-death or suppressed rows for the 15 Leading Causes grouping.',
       );
     }
     const otherTokens = tallyOtherTokens(cellNotes, spec);
@@ -858,6 +924,12 @@ export const queryWonder = tool('cdc_query_wonder', {
       );
     }
     if (provisionalLag) notices.push(...provisionalLag.notices);
+    if (causeRewrites.length > 0) {
+      notices.push(formatChapterRewriteNotice('cause_icd10', causeRewrites));
+    }
+    if (mcdRewrites.length > 0) {
+      notices.push(formatChapterRewriteNotice('mcd_icd10', mcdRewrites));
+    }
     ctx.enrich.total(total);
     /**
      * `enrich.truncated()` writes `notice` itself and last-wins over `enrich.notice`, so the

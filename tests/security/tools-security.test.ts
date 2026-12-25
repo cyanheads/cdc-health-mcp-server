@@ -103,7 +103,6 @@ describe('Security — input validation', () => {
       'localhost',
       '169.254.169.254',
       'DATA.CDC.GOV', // case-sensitive enum
-      '',
     ];
 
     it.each(disallowedDomains)('rejects domain %j in discoverDatasets', (domain) => {
@@ -121,6 +120,20 @@ describe('Security — input validation', () => {
     it.each(disallowedDomains)('rejects domain %j in listCatalogVocabulary', (domain) => {
       expect(() => listCatalogVocabulary.input.parse({ domain })).toThrow();
     });
+
+    it.each(['', '  '])(
+      'defaults blank domain %j safely to data.cdc.gov across all four Socrata tools',
+      (domain) => {
+        expect(discoverDatasets.input.parse({ domain }).domain).toBe('data.cdc.gov');
+        expect(getDatasetSchema.input.parse({ datasetId: 'ab12-cd34', domain }).domain).toBe(
+          'data.cdc.gov',
+        );
+        expect(queryDataset.input.parse({ datasetId: 'ab12-cd34', domain }).domain).toBe(
+          'data.cdc.gov',
+        );
+        expect(listCatalogVocabulary.input.parse({ domain }).domain).toBe('data.cdc.gov');
+      },
+    );
 
     it('accepts the two allowlisted CDC Socrata hosts', () => {
       for (const domain of ['data.cdc.gov', 'chronicdata.cdc.gov'] as const) {
@@ -225,12 +238,16 @@ describe('Security — input validation', () => {
       expect(() => discoverDatasets.input.parse({ offset: 10000 })).toThrow();
     });
 
-    it.each(['Dataset', 'DATASET', 'datasets', 'bogus', '', 'dataset,filter', 'dataset&only=x'])(
+    it.each(['Dataset', 'DATASET', 'datasets', 'bogus', 'dataset,filter', 'dataset&only=x'])(
       'rejects asset_types entry %j — the catalog answers any unrecognized type with an empty page',
       (value) => {
         expect(() => discoverDatasets.input.parse({ asset_types: [value] })).toThrow();
       },
     );
+
+    it('drops blank asset_types entries so an all-blank list reads as unset', () => {
+      expect(discoverDatasets.input.parse({ asset_types: ['', '  '] }).asset_types).toBeUndefined();
+    });
 
     it('accepts oversized query string without throwing at schema level (passed to service)', async () => {
       // The tool schema does not restrict query length — oversized queries are passed to
@@ -263,9 +280,11 @@ describe('Security — input validation', () => {
       expect(input.limit).toBe(1);
     });
 
-    it('accepts limit of 1000 (the per-call cap) and a larger one the handler clamps to it', () => {
-      expect(queryDataset.input.parse({ datasetId: 'ab12-cd34', limit: 1000 }).limit).toBe(1000);
+    it('accepts limit of 5000 (the per-call cap) and a larger one the handler clamps to it', () => {
       expect(queryDataset.input.parse({ datasetId: 'ab12-cd34', limit: 5000 }).limit).toBe(5000);
+      expect(queryDataset.input.parse({ datasetId: 'ab12-cd34', limit: 10_000 }).limit).toBe(
+        10_000,
+      );
     });
 
     it('rejects negative offset', () => {
@@ -736,8 +755,9 @@ describe('Security — input validation', () => {
       expect(queryWonder.input.parse({ group_by: [dim] }).group_by).toEqual([dim]);
     });
 
-    it('rejects an empty or oversized group_by list', () => {
-      expect(() => queryWonder.input.parse({ group_by: [] })).toThrow();
+    it('defaults an empty or blank-only group_by list to ["year"] and rejects an oversized list', () => {
+      expect(queryWonder.input.parse({ group_by: [] }).group_by).toEqual(['year']);
+      expect(queryWonder.input.parse({ group_by: ['', '  '] }).group_by).toEqual(['year']);
       expect(() =>
         queryWonder.input.parse({ group_by: ['year', 'age_group', 'sex', 'race', 'year'] }),
       ).toThrow();
@@ -745,12 +765,26 @@ describe('Security — input validation', () => {
 
     const CURRENT_YEAR = new Date().getUTCFullYear();
 
-    it.each([
-      { from: 1998, to: 2000 },
-      { from: 1999, to: CURRENT_YEAR + 1 },
-    ])('rejects year_range %j', (range) => {
-      expect(() => queryWonder.input.parse({ year_range: range })).toThrow();
+    it('rejects year_range before 1999 at schema validation', () => {
+      expect(() => queryWonder.input.parse({ year_range: { from: 1998, to: 2000 } })).toThrow();
     });
+
+    it.each([
+      { from: 1999, to: CURRENT_YEAR + 1 },
+      { from: 1999, to: 999_999 },
+    ])(
+      'rejects future or extreme year_range %j in the handler before any fetch or XML expansion',
+      async (range) => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+        const ctx = createMockContext({ errors: queryWonder.errors });
+        const parsed = queryWonder.input.parse({ database: 'provisional', year_range: range });
+        await expect(queryWonder.handler(parsed, ctx)).rejects.toMatchObject({
+          data: { reason: 'invalid_query' },
+        });
+        expect(fetchSpy).not.toHaveBeenCalled();
+        fetchSpy.mockRestore();
+      },
+    );
 
     it('leaves a reversed year_range inside the bounds to the handler', () => {
       /**
@@ -851,15 +885,15 @@ describe('Security — input validation', () => {
   });
 
   describe('format — output encoding', () => {
-    it('queryDataset format collapses newlines in cell values to spaces', () => {
+    it('queryDataset format renders cell newlines as a single-line JSON code span', () => {
       const blocks = queryDataset.format!({
         rows: [{ note: 'line1\nline2' }],
         rowCount: 1,
       });
       const text = (blocks[0] as { type: 'text'; text: string }).text;
-      // Cell value with embedded newline is rendered as a single-line 'line1 line2'
-      expect(text).toContain('line1 line2');
-      // The cell itself should not contain a raw newline (it was collapsed)
+      // Cell value with embedded newline renders as a single-line JSON code span (`"line1\nline2"`)
+      expect(text).toContain('`"line1\\nline2"`');
+      // The cell itself should not contain a raw newline that splits the table row
       const tableRows = text.split('\n').filter((l) => l.startsWith('|'));
       const dataRow = tableRows.find((l) => l.includes('line1'));
       expect(dataRow).toBeDefined();

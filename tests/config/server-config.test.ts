@@ -96,8 +96,8 @@ describe('CDC_NORMALIZE_INPUT_CASE', () => {
   });
 
   describe('the advertised tool schemas', () => {
-    /** The patterns cause_icd10, mcd_icd10, and datasetId advertised before the switch existed. */
-    const ICD10_PATTERN = '^[A-Z][0-9]{2}(\\.[0-9]+)?(-[A-Z][0-9]{2}(\\.[0-9]+)?)?$';
+    /** The patterns cause_icd10, mcd_icd10, and datasetId advertise (case-sensitive, with O00-O9A). */
+    const ICD10_PATTERN = '^(?:O00-O9A|[A-Z][0-9]{2}(\\.[0-9]+)?(-[A-Z][0-9]{2}(\\.[0-9]+)?)?)$';
     const DATASET_ID_PATTERN = '^[a-z0-9]{4}-[a-z0-9]{4}$';
 
     /** The raw `tools/list` response body, from definitions loaded fresh under the current env. */

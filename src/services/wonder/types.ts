@@ -26,11 +26,49 @@ export type WonderDatabase = (typeof WONDER_DATABASES)[number];
 export const WONDER_DEFAULT_DATABASE: WonderDatabase = 'underlying_1999_2020';
 
 /**
- * The provisional database rolls forward continuously ("2018 through Last Week"), so its last
- * year is whatever year it is now rather than a figure baked into the source. Read once at
- * module load — a mortality database gaining a year mid-process is not a case worth handling.
+ * Baseline latest final year verified live on the 2018-on single-race databases (D158, D157).
+ * Raised in-process whenever a D158 or D157 response reports a newer 4-digit `<dataset vintage>`,
+ * so a newly released final year flows into `groupingValueCounts` and default years without a
+ * code change, while an unreleased calendar year never inflates row bounds prematurely.
  */
-const CURRENT_YEAR = new Date().getUTCFullYear();
+export const WONDER_FINAL_VINTAGE_BASELINE = 2025;
+
+let observedFinalVintage = WONDER_FINAL_VINTAGE_BASELINE;
+
+/**
+ * Raise the in-process latest final year when a D158 or D157 response carries a newer 4-digit
+ * `<dataset vintage>`. Monotonic — older responses never lower the baseline.
+ */
+export function recordFinalVintage(year: number): void {
+  if (Number.isInteger(year) && year > observedFinalVintage) {
+    observedFinalVintage = year;
+  }
+}
+
+/** Reset the in-process latest final year to {@link WONDER_FINAL_VINTAGE_BASELINE} (for tests). */
+export function resetObservedFinalVintage(): void {
+  observedFinalVintage = WONDER_FINAL_VINTAGE_BASELINE;
+}
+
+/** How a database's upper year bound evolves over time. */
+export type WonderSpanKind = 'fixed' | 'final_rolling' | 'provisional';
+
+/** Per-call year bounds for one WONDER mortality database. */
+export interface WonderYearSpan {
+  /** Earliest year the database holds. */
+  firstYear: number;
+  /**
+   * Highest year the database is known to hold right now, used for `groupingValueCounts` and
+   * default-year calculations (2020 for D76/D77; baseline 2025 or newer observed vintage for
+   * D158/D157; current UTC year for D176).
+   */
+  latestAvailableYear: number;
+  /**
+   * Highest year a caller may request in `year_range` (2020 for D76/D77; max of current UTC
+   * year − 1 and observed final vintage for D158/D157; current UTC year for D176).
+   */
+  maxRequestedYear: number;
+}
 
 /**
  * The pseudo-code CDC lists in the provisional database's ICD-10 finders for deaths whose
@@ -58,6 +96,74 @@ export const WONDER_LAG_WINDOW_DAYS = 24 * 7;
 
 /** Which cause finder a filter drives: the underlying cause, or any cause on the certificate. */
 export type WonderCauseFinder = 'underlying' | 'multiple';
+
+/** One ICD-10 chapter-range rewrite applied to match WONDER's tree node for a finder. */
+export interface WonderChapterRewrite {
+  /** The accepted WONDER chapter node sent on the wire. */
+  target: string;
+  /**
+   * Postprocedural codes present in the multiple-cause (`.V13`) chapter node that the sent
+   * underlying-cause (`.V2`) node omits. Set only on the four UCD→MCD reverse rewrites, which
+   * widen the filter rather than dropping boundary codes WONDER does not hold.
+   */
+  widenedCodes?: string;
+}
+
+/**
+ * Published WHO ICD-10 and ICD-10-CM chapter ranges whose WONDER node ends at the same
+ * narrower or wider code on both the underlying-cause (`.V2`) and multiple-cause (`.V13`)
+ * finders. WONDER holds none of the dropped boundary codes (`D49`, `F00`, `G99`, `J99`,
+ * `K93-K95`, `L99`, `O9A`, `V00`, `Y90-Y99`), so rewriting loses no deaths.
+ */
+const SHARED_CHAPTER_REWRITES: readonly (readonly [string, WonderChapterRewrite])[] = [
+  ['C00-D49', { target: 'C00-D48' }],
+  ['F00-F99', { target: 'F01-F99' }],
+  ['G00-G99', { target: 'G00-G98' }],
+  ['J00-J99', { target: 'J00-J98' }],
+  ['K00-K93', { target: 'K00-K92' }],
+  ['K00-K95', { target: 'K00-K92' }],
+  ['L00-L99', { target: 'L00-L98' }],
+  ['O00-O9A', { target: 'O00-O99' }],
+  ['U00-U85', { target: 'U00-U99' }],
+  ['V01-Y98', { target: 'V01-Y89' }],
+  ['V00-Y99', { target: 'V01-Y89' }],
+];
+
+/**
+ * Per-finder chapter-range rewrite tables. Four chapters (`E00`, `H00`, `H60`, `N00`) differ
+ * between `.V2` and `.V13` because `.V13` includes postprocedural codes (`E89`, `H58-H59`,
+ * `H94-H95`, `N99`) that `.V2` omits; reusing an `icd_chapter` row's `cause_code` in `mcd_icd10`
+ * widens to `.V13`'s chapter node and names those added codes.
+ */
+const CHAPTER_REWRITES: Record<WonderCauseFinder, ReadonlyMap<string, WonderChapterRewrite>> = {
+  underlying: new Map([
+    ...SHARED_CHAPTER_REWRITES,
+    ['E00-E89', { target: 'E00-E88' }],
+    ['E00-E90', { target: 'E00-E88' }],
+    ['H00-H59', { target: 'H00-H57' }],
+    ['H60-H95', { target: 'H60-H93' }],
+    ['N00-N99', { target: 'N00-N98' }],
+  ]),
+  multiple: new Map([
+    ...SHARED_CHAPTER_REWRITES,
+    ['E00-E90', { target: 'E00-E89' }],
+    ['E00-E88', { target: 'E00-E89', widenedCodes: 'E89' }],
+    ['H00-H57', { target: 'H00-H59', widenedCodes: 'H58-H59' }],
+    ['H60-H93', { target: 'H60-H95', widenedCodes: 'H94-H95' }],
+    ['N00-N98', { target: 'N00-N99', widenedCodes: 'N99' }],
+  ]),
+};
+
+/**
+ * Look up the WONDER chapter-node rewrite for an ICD-10 range on `finder`, or `undefined` when
+ * the code should be sent as given.
+ */
+export function rewriteChapterRange(
+  code: string,
+  finder: WonderCauseFinder,
+): WonderChapterRewrite | undefined {
+  return CHAPTER_REWRITES[finder].get(code);
+}
 
 /**
  * The ICD-10 spans, first and last three-character code, whose cause the provisional database
@@ -115,6 +221,8 @@ export function reachesLagWithheldCause(
 export interface WonderDatabaseSpec {
   /** First year the database holds. */
   firstYear: number;
+  /** Last year for closed-span databases (`spanKind === 'fixed'`). Absent on rolling databases. */
+  fixedLastYear?: number;
   /** WONDER dataset code, e.g. "D76" — the last path segment of the controller URL. */
   id: string;
   /**
@@ -122,8 +230,6 @@ export interface WonderDatabaseSpec {
    * provisional database does — the final ones carry no withheld-cause backlog.
    */
   lagWithheldCause: boolean;
-  /** Last year the database holds. */
-  lastYear: number;
   /**
    * True when the database carries a multiple-cause finder (`.V13`) — a filter on any cause
    * listed anywhere on the death certificate, not just the one certified as underlying.
@@ -136,7 +242,13 @@ export interface WonderDatabaseSpec {
    * other.
    */
   raceVariable: 'V8' | 'V42';
-  /** WONDER's own title for the database, as its request form reports it. */
+  /** How this database's upper year bound behaves over time. */
+  spanKind: WonderSpanKind;
+  /**
+   * Fallback title for the database before any response arrives (used in pre-request validation
+   * errors and twin-database notices). Rolling final databases omit their end year here; live
+   * results carry CDC's own `<dataset label>` instead.
+   */
   title: string;
   /**
    * The underlying-cause database covering the same years, when one exists. A multiple-cause
@@ -174,7 +286,8 @@ export const WONDER_DATABASE_SPECS: Record<WonderDatabase, WonderDatabaseSpec> =
     title: 'Underlying Cause of Death, 1999-2020',
     unreliableCriterion: UNRELIABLE_BY_DEATH_COUNT,
     firstYear: 1999,
-    lastYear: 2020,
+    fixedLastYear: 2020,
+    spanKind: 'fixed',
     raceVariable: 'V8',
     multipleCause: false,
     lagWithheldCause: false,
@@ -184,17 +297,17 @@ export const WONDER_DATABASE_SPECS: Record<WonderDatabase, WonderDatabaseSpec> =
     title: 'Provisional Mortality Statistics, 2018 through Last Week',
     unreliableCriterion: UNRELIABLE_BY_INTERVAL_WIDTH,
     firstYear: 2018,
-    lastYear: CURRENT_YEAR,
+    spanKind: 'provisional',
     raceVariable: 'V42',
     multipleCause: true,
     lagWithheldCause: true,
   },
   underlying_2018_2024: {
     id: 'D158',
-    title: 'Underlying Cause of Death, 2018-2024, Single Race',
+    title: 'Underlying Cause of Death, Single Race',
     unreliableCriterion: UNRELIABLE_BY_INTERVAL_WIDTH,
     firstYear: 2018,
-    lastYear: 2024,
+    spanKind: 'final_rolling',
     raceVariable: 'V42',
     multipleCause: false,
     lagWithheldCause: false,
@@ -204,7 +317,8 @@ export const WONDER_DATABASE_SPECS: Record<WonderDatabase, WonderDatabaseSpec> =
     title: 'Multiple Cause of Death, 1999-2020',
     unreliableCriterion: UNRELIABLE_BY_DEATH_COUNT,
     firstYear: 1999,
-    lastYear: 2020,
+    fixedLastYear: 2020,
+    spanKind: 'fixed',
     raceVariable: 'V8',
     multipleCause: true,
     lagWithheldCause: false,
@@ -212,10 +326,10 @@ export const WONDER_DATABASE_SPECS: Record<WonderDatabase, WonderDatabaseSpec> =
   },
   multiple_2018_2024: {
     id: 'D157',
-    title: 'Multiple Cause of Death, 2018-2024, Single Race',
+    title: 'Multiple Cause of Death, Single Race',
     unreliableCriterion: UNRELIABLE_BY_INTERVAL_WIDTH,
     firstYear: 2018,
-    lastYear: 2024,
+    spanKind: 'final_rolling',
     raceVariable: 'V42',
     multipleCause: true,
     lagWithheldCause: false,
@@ -223,16 +337,43 @@ export const WONDER_DATABASE_SPECS: Record<WonderDatabase, WonderDatabaseSpec> =
   },
 };
 
+/** Earliest year covered by any WONDER mortality database (`1999`). */
+export const WONDER_FIRST_YEAR = Math.min(
+  ...Object.values(WONDER_DATABASE_SPECS).map((d) => d.firstYear),
+);
+
 /**
- * Union of every database's year span. The `year_range` input carries these as plain numeric
- * bounds so the emitted JSON Schema states a range a client can read; the span of the database
- * actually selected is narrower and is enforced in the handler, where a rejection can carry a
- * recovery hint naming that database's real span.
+ * Compute the live year span for a database per call so long-running processes pick up UTC
+ * year rollovers and newly observed final vintages without restarting.
  */
-export const WONDER_YEAR_BOUNDS = {
-  first: Math.min(...Object.values(WONDER_DATABASE_SPECS).map((d) => d.firstYear)),
-  last: Math.max(...Object.values(WONDER_DATABASE_SPECS).map((d) => d.lastYear)),
-} as const;
+export function wonderYearSpan(
+  database?: WonderDatabase | undefined,
+  now: Date = new Date(),
+): WonderYearSpan {
+  const spec = wonderDatabaseSpec(database);
+  switch (spec.spanKind) {
+    case 'fixed': {
+      const last = spec.fixedLastYear ?? spec.firstYear;
+      return { firstYear: spec.firstYear, latestAvailableYear: last, maxRequestedYear: last };
+    }
+    case 'final_rolling': {
+      const currentUtcYear = now.getUTCFullYear();
+      return {
+        firstYear: spec.firstYear,
+        latestAvailableYear: observedFinalVintage,
+        maxRequestedYear: Math.max(currentUtcYear - 1, observedFinalVintage),
+      };
+    }
+    case 'provisional': {
+      const currentUtcYear = now.getUTCFullYear();
+      return {
+        firstYear: spec.firstYear,
+        latestAvailableYear: currentUtcYear,
+        maxRequestedYear: currentUtcYear,
+      };
+    }
+  }
+}
 
 /** Resolve a database selection to its specification. */
 export function wonderDatabaseSpec(database?: WonderDatabase | undefined): WonderDatabaseSpec {
@@ -336,6 +477,7 @@ export const WONDER_MAX_TABLE_ROWS = 10_000;
 const CAUSE_GROUPING_VALUES = {
   icd_chapter: 20,
   icd_subchapter: 177,
+  icd_subchapter_unhidden: 179,
   cause_113: 137,
   leading_causes: 15,
   injury_intent: 6,
@@ -373,11 +515,15 @@ export interface WonderGroupingValues {
  * known before CDC answers. Every count is a ceiling: CDC hides strata with no deaths, so a
  * table usually holds fewer rows.
  */
-export function groupingValueCounts(options: WonderQueryOptions): WonderGroupingValues[] {
+export function groupingValueCounts(
+  options: WonderQueryOptions,
+  now: Date = new Date(),
+): WonderGroupingValues[] {
   const spec = wonderDatabaseSpec(options.database);
+  const span = wonderYearSpan(options.database, now);
   const years = options.yearRange
     ? options.yearRange.to - options.yearRange.from + 1
-    : spec.lastYear - spec.firstYear + 1;
+    : span.latestAvailableYear - span.firstYear + 1;
   const withheldRow = spec.lagWithheldCause ? 1 : 0;
   return options.groupBy.map((dimension) => {
     const finer = FINER_LEVEL[dimension];
@@ -405,6 +551,9 @@ export function groupingValueCounts(options: WonderQueryOptions): WonderGrouping
       case 'cause_113':
         return CAUSE_GROUPING_VALUES[dimension] + withheldRow;
       case 'icd_subchapter':
+        return options.showHiddenRows
+          ? CAUSE_GROUPING_VALUES.icd_subchapter_unhidden + withheldRow
+          : CAUSE_GROUPING_VALUES.icd_subchapter;
       case 'leading_causes':
       case 'injury_intent':
         return CAUSE_GROUPING_VALUES[dimension];
@@ -486,6 +635,11 @@ export interface WonderQueryOptions {
   mcdIcd10?: string[] | undefined;
   /** Sex filter. Defaults to all. */
   sex?: WonderSex | undefined;
+  /**
+   * When true, emit `O_show_zeros=true` and `O_show_suppressed=true` so WONDER returns zero-death
+   * and suppressed (1–9 death) strata instead of hiding them. Defaults to false.
+   */
+  showHiddenRows?: boolean | undefined;
   /** Inclusive year range within the selected database's span. Omit for all years. */
   yearRange?: WonderYearRange | undefined;
 }

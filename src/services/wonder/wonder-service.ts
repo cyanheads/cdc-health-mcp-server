@@ -24,13 +24,14 @@
 import { rateLimited, serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { USER_AGENT } from '@/services/user-agent.js';
 import {
+  recordFinalVintage,
   type WonderDatabaseSpec,
   type WonderQueryOptions,
   type WonderResult,
   wonderDatabaseSpec,
 } from './types.js';
 import { type BuiltRequest, buildRequestXml } from './xml-builder.js';
-import { parseDataTable, parseDataThrough, parseMessages } from './xml-parser.js';
+import { parseDatasetInfo, parseDataTable, parseMessages } from './xml-parser.js';
 
 /** WONDER is always this host — not configurable (unlike Socrata's multi-portal reality). */
 const WONDER_BASE_URL = 'https://wonder.cdc.gov';
@@ -54,6 +55,27 @@ const MIN_REQUEST_INTERVAL_MS = 16_000;
  * `invalid_query` and 429 → `rate_limited` classification.
  */
 const REQUEST_DEADLINE_MS = 20_000;
+
+const UNRELEASED_YEAR_ERROR = /Invalid 'Year\/Month' codes were found:/i;
+const INVALID_ICD10_ERROR =
+  /Invalid '(?:MCD - )?ICD-10 Codes' codes were found:|Check the Finder Tool for valid (?:MCD - )?ICD-10 Codes/i;
+
+/** Actionable suffixes appended to WONDER's `<message>` for recognized rejection patterns. */
+function rejectionHints(message: string, spec: WonderDatabaseSpec): string {
+  let hints = '';
+  if (UNRELEASED_YEAR_ERROR.test(message)) {
+    if (spec.spanKind === 'final_rolling') {
+      hints += ` That year may not be finalized in ${spec.id} yet — end year_range earlier, or query database "provisional" for recent years.`;
+    } else if (spec.spanKind === 'provisional') {
+      hints += ` That year may not have provisional data in ${spec.id} yet — end year_range earlier.`;
+    }
+  }
+  if (INVALID_ICD10_ERROR.test(message)) {
+    hints +=
+      ' Query with group_by: ["icd_chapter"] or ["icd_subchapter"] to list accepted underlying-cause ranges as cause_code (or pass individual codes as a list for a non-tree span).';
+  }
+  return hints;
+}
 
 /** Resolve when `turn` does, or reject at once with the abort reason if `signal` fires first. */
 function awaitTurn(turn: Promise<void>, signal?: AbortSignal): Promise<void> {
@@ -191,10 +213,13 @@ export class WonderService {
         // validation error so the agent can correct the query. A bodyless failure is infrastructure.
         const message = messages[0];
         if (message) {
-          throw validationError(`CDC WONDER rejected the request: ${message}`, {
-            reason: 'invalid_query',
-            status: response.status,
-          });
+          throw validationError(
+            `CDC WONDER rejected the request: ${message}${rejectionHints(message, spec)}`,
+            {
+              reason: 'invalid_query',
+              status: response.status,
+            },
+          );
         }
         throw serviceUnavailable(
           `CDC WONDER returned an unexpected response (HTTP ${response.status}). Retry after a brief delay.`,
@@ -215,13 +240,16 @@ export class WonderService {
         columns,
         dimensionCount,
       );
-      const dataThrough = parseDataThrough(body);
+      const datasetInfo = parseDatasetInfo(body);
+      if (spec.spanKind === 'final_rolling' && datasetInfo.finalVintage !== undefined) {
+        recordFinalVintage(datasetInfo.finalVintage);
+      }
       return {
         rows,
         rowCount: rows.length,
         database: spec.id,
-        databaseTitle: spec.title,
-        ...(dataThrough ? { dataThrough } : {}),
+        databaseTitle: datasetInfo.label ?? spec.title,
+        ...(datasetInfo.dataThrough ? { dataThrough: datasetInfo.dataThrough } : {}),
         caveats,
         cellNotes,
         messages,

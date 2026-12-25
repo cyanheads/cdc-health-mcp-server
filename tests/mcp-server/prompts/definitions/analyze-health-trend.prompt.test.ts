@@ -61,17 +61,6 @@ const TOOL_VOCABULARY = (() => {
   return vocabulary;
 })();
 
-/** WONDER's year bounds as the tool actually enforces them, read off its input schema. */
-const WONDER_YEARS = (() => {
-  const schema = z.toJSONSchema(queryWonder.input) as unknown as {
-    properties: {
-      year_range: { properties: { from: { minimum: number }; to: { maximum: number } } };
-    };
-  };
-  const { from, to } = schema.properties.year_range.properties;
-  return { first: from.minimum, last: to.maximum };
-})();
-
 /** Lowercase-initial identifiers the prompt wraps in backticks — i.e. names it borrows. */
 function backtickedIdentifiers(text: string): string[] {
   return [...text.matchAll(/`([^`]+)`/g)]
@@ -118,6 +107,21 @@ describe('analyze_health_trend', () => {
   it('defaults to national level when geography omitted', async () => {
     const text = await generate(analyzeHealthTrend.args!.parse({ topic: 'flu trends' }));
     expect(text).toContain('national level');
+  });
+
+  it('treats blank or whitespace-only optional timeRange and geography as unset', async () => {
+    const baseline = await generate(analyzeHealthTrend.args!.parse({ topic: 'flu trends' }));
+    const whitespace = await generate(
+      analyzeHealthTrend.args!.parse({
+        topic: 'flu trends',
+        timeRange: '   ',
+        geography: ' \t\n ',
+      }),
+    );
+    expect(whitespace).toBe(baseline);
+    expect(whitespace).not.toContain('Focus on the period');
+    expect(whitespace).not.toContain('Geographic scope:');
+    expect(whitespace).toContain('Start at the national level.');
   });
 
   it('closes the topic sentence before the ones that follow it', async () => {
@@ -180,8 +184,11 @@ describe('analyze_health_trend', () => {
 
       expect(wonderGuidance).toBeDefined();
       expect(wonderGuidance).toContain('national scope');
-      // The span the prompt advertises has to be the span the tool accepts.
-      expect(wonderGuidance).toContain(`${WONDER_YEARS.first}–${WONDER_YEARS.last}`);
+      // The prompt states the live rolling span rather than a startup-pinned end year.
+      expect(wonderGuidance).toContain('1999 through the current year');
+      expect(wonderGuidance).toContain('2018 through the latest final year');
+      expect(wonderGuidance).not.toContain('2018–2024');
+      expect(analyzeHealthTrend.description).toContain('1999 through the current year');
       // The sub-national limit is upstream policy and holds on every database — the prompt
       // must not let a reader take the database selector for a way around it.
       expect(wonderGuidance).toContain('no sub-national breakdown');

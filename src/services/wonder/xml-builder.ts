@@ -212,10 +212,9 @@ function param(name: string, values: string | string[]): string {
  * (V9/V10/V27, plus the occurrence-location finders on the provisional database) is pinned to
  * *All* here and never exposed as an input.
  *
- * `O_show_zeros` and `O_show_suppressed` are deliberately absent: sending them would return the
- * rows WONDER hides, which changes the result set materially rather than adding a field, and
- * needs its own design pass (rationale in `docs/design.md`). The hidden rows are disclosed
- * through `messages` instead.
+ * `O_show_zeros` and `O_show_suppressed` are omitted by default so WONDER's standard hiding and
+ * disclosure behavior stays untouched; `buildRequestXml` adds both as `'true'` only when the
+ * caller opts in with `showHiddenRows: true`.
  */
 function fixedParams(
   database: WonderDatabase,
@@ -425,6 +424,12 @@ export function buildRequestXml(options: WonderQueryOptions): BuiltRequest {
     params[`F_${id}.V1`] = years;
     params[`V_${id}.V1`] = years;
     params[`I_${id}.V1`] = `${from}–${to}`;
+  }
+
+  // Opt-in unhiding of zero-death and suppressed-death rows (omitted by default).
+  if (options.showHiddenRows) {
+    params.O_show_zeros = 'true';
+    params.O_show_suppressed = 'true';
   }
 
   const xml = `<request-parameters>${Object.entries(params)

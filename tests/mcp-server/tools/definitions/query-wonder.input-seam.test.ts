@@ -12,6 +12,7 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 import { queryWonder } from '@/mcp-server/tools/definitions/query-wonder.tool.js';
 import {
+  resetObservedFinalVintage,
   WONDER_AGE_GROUPS,
   WONDER_DATABASES,
   type WonderAgeGroup,
@@ -134,6 +135,8 @@ describe('cdc_query_wonder input handling over the real service', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
+    resetObservedFinalVintage();
   });
 
   describe('database arguments', () => {
@@ -188,7 +191,34 @@ describe('cdc_query_wonder input handling over the real service', () => {
         database: 'd158',
         year_range: { from: 2017, to: 2017 },
       });
-      expectInvalidQueryBeforeRequest(result);
+      const { message } = expectInvalidQueryBeforeRequest(result);
+      expect(message).toContain('2018 through the latest final year');
+      expect(message).not.toContain('2018–2024');
+    });
+
+    it('validates D158 year_range against current UTC year - 1 without naming it in errors', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2027-03-01T00:00:00Z'));
+      respondWith(FOUR_MEASURE_TABLE);
+
+      // In 2027, 2026 passes handler validation (maxRequestedYear = 2026).
+      const ok = await runToolContract(queryWonder, {
+        database: 'underlying_2018_2024',
+        year_range: { from: 2026, to: 2026 },
+      });
+      expect(ok.isError).toBeFalsy();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      // In 2027, 2027 fails before any fetch and never quotes "current UTC year" or "2026".
+      fetchSpy.mockClear();
+      const tooNew = await runToolContract(queryWonder, {
+        database: 'underlying_2018_2024',
+        year_range: { from: 2027, to: 2027 },
+      });
+      const { message } = expectInvalidQueryBeforeRequest(tooNew);
+      expect(message).toContain('D158 (Underlying Cause of Death, Single Race)');
+      expect(message).toContain('holds 2018 through the latest final year');
+      expect(message).not.toContain('current UTC year');
     });
 
     it.each(['D999', 'D７６', 'D76\n', 'PROVISIONAL', 76, ['D76']])(
@@ -442,6 +472,26 @@ describe('cdc_query_wonder input handling over the real service', () => {
         const result = await runToolContract(queryWonder, input);
         expect(result.isError).toBeFalsy();
         expect(fetchSpy).toHaveBeenCalledTimes(1);
+      });
+
+      it('accepts D158 year × race × icd_subchapter by default (9,912) and rejects it with show_hidden_rows (10,024)', async () => {
+        respondWith(FOUR_MEASURE_TABLE);
+        const normal = await runToolContract(queryWonder, {
+          database: 'underlying_2018_2024',
+          group_by: ['year', 'race', 'icd_subchapter'],
+        });
+        expect(normal.isError).toBeFalsy();
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+        fetchSpy.mockClear();
+        const unhidden = await runToolContract(queryWonder, {
+          database: 'underlying_2018_2024',
+          group_by: ['year', 'race', 'icd_subchapter'],
+          show_hidden_rows: true,
+        });
+        const { message } = expectInvalidQueryBeforeRequest(unhidden);
+        expect(message).toContain('up to 10,024 rows on D158');
+        expect(message).toContain('icd_subchapter 179');
       });
 
       it.each<[string, Record<string, unknown>, string]>([
@@ -845,9 +895,308 @@ describe('cdc_query_wonder input handling over the real service', () => {
         expect.objectContaining({
           code: 'invalid_format',
           path: ['cause_icd10', 1],
-          pattern: '/^[A-Z][0-9]{2}(\\.[0-9]+)?(-[A-Z][0-9]{2}(\\.[0-9]+)?)?$/',
+          pattern: '/^(?:O00-O9A|[A-Z][0-9]{2}(\\.[0-9]+)?(-[A-Z][0-9]{2}(\\.[0-9]+)?)?)$/',
         }),
       ]);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('representation repairs and pass-through ICD-10 nodes (characterization)', () => {
+    it('repairs lone strings, stringified arrays, and null-as-absent, while rejecting comma lists', async () => {
+      respondWith(FOUR_MEASURE_TABLE);
+      const loneGroup = await runToolContract(queryWonder, {
+        group_by: 'sex',
+        year_range: { from: 2019, to: 2019 },
+      });
+      expect(loneGroup.isError).toBeFalsy();
+      expect(values(sentRequests().at(-1)!, 'B_1')).toEqual(['D76.V7']);
+
+      initWonderService();
+      const loneAge = await runToolContract(queryWonder, {
+        age_groups: '25-34',
+        year_range: { from: 2019, to: 2019 },
+      });
+      expect(loneAge.isError).toBeFalsy();
+      expect(values(sentRequests().at(-1)!, 'V_D76.V5')).toEqual(['25-34']);
+
+      initWonderService();
+      const jsonArray = await runToolContract(queryWonder, {
+        group_by: '["sex"]',
+        year_range: { from: 2019, to: 2019 },
+      });
+      expect(jsonArray.isError).toBeFalsy();
+      expect(values(sentRequests().at(-1)!, 'B_1')).toEqual(['D76.V7']);
+
+      initWonderService();
+      const nulls = await runToolContract(queryWonder, {
+        database: null,
+        sex: null,
+        group_by: null,
+        cause_icd10: null,
+        year_range: { from: 2019, to: 2019 },
+      });
+      expect(nulls.isError).toBeFalsy();
+      expect(fetchSpy.mock.calls.at(-1)?.[0]).toBe(
+        'https://wonder.cdc.gov/controller/datarequest/D76',
+      );
+      expect(values(sentRequests().at(-1)!, 'B_1')).toEqual(['D76.V1-level1']);
+      expect(values(sentRequests().at(-1)!, 'F_D76.V2')).toEqual(['*All*']);
+
+      const comma = await runToolContract(queryWonder, { group_by: 'year,sex' });
+      expect(comma.isError).toBe(true);
+      expect(errorOf(comma).data.reason).toBe('invalid_arguments');
+    });
+
+    it.each([
+      ['underlying_2018_2024', 'cause_icd10', 'F_D158.V2', 'J09-J18'],
+      ['underlying_2018_2024', 'cause_icd10', 'F_D158.V2', 'C00-C97'],
+      ['underlying_2018_2024', 'cause_icd10', 'F_D158.V2', 'U00-U49'],
+      ['multiple_2018_2024', 'mcd_icd10', 'F_D157.V13', 'E00-E89'],
+      ['multiple_2018_2024', 'mcd_icd10', 'F_D157.V13', 'H00-H59'],
+      ['multiple_2018_2024', 'mcd_icd10', 'F_D157.V13', 'H60-H95'],
+      ['multiple_2018_2024', 'mcd_icd10', 'F_D157.V13', 'N00-N99'],
+    ] as const)(
+      'passes accepted WONDER node on %s (%s, param %s, code %s) through without a rewrite notice',
+      async (database, field, paramName, code) => {
+        respondWith(FOUR_MEASURE_TABLE);
+        const result = await runToolContract(queryWonder, {
+          database,
+          [field]: code,
+          year_range: { from: 2024, to: 2024 },
+        });
+        expect(result.isError).toBeFalsy();
+        expect(values(sentRequests()[0]!, paramName)).toEqual([code]);
+        expect((result.structuredContent as { notice?: string }).notice ?? '').not.toContain(
+          'rewritten',
+        );
+      },
+    );
+  });
+
+  describe('ICD-10 chapter-range rewrites, en dashes, and invalid-code recovery (#106)', () => {
+    it.each([
+      ['C00-D49', 'C00-D48'],
+      ['E00-E89', 'E00-E88'],
+      ['E00-E90', 'E00-E88'],
+      ['F00-F99', 'F01-F99'],
+      ['G00-G99', 'G00-G98'],
+      ['H00-H59', 'H00-H57'],
+      ['H60-H95', 'H60-H93'],
+      ['J00-J99', 'J00-J98'],
+      ['K00-K93', 'K00-K92'],
+      ['K00-K95', 'K00-K92'],
+      ['L00-L99', 'L00-L98'],
+      ['N00-N99', 'N00-N98'],
+      ['O00-O9A', 'O00-O99'],
+      ['U00-U85', 'U00-U99'],
+      ['V01-Y98', 'V01-Y89'],
+      ['V00-Y99', 'V01-Y89'],
+    ] as const)(
+      'rewrites cause_icd10 %s → %s in XML, effectiveQuery, and notice on both surfaces',
+      async (sent, target) => {
+        respondWith(FOUR_MEASURE_TABLE);
+        const result = await runToolContract(queryWonder, {
+          database: 'underlying_2018_2024',
+          cause_icd10: sent,
+          year_range: { from: 2024, to: 2024 },
+        });
+        expect(result.isError).toBeFalsy();
+        const [xml] = sentRequests();
+        expect(values(xml!, 'F_D158.V2')).toEqual([target]);
+        expect(values(xml!, 'I_D158.V2')).toEqual([target]);
+        const sc = result.structuredContent as { effectiveQuery: string; notice?: string };
+        expect(sc.effectiveQuery).toContain(`underlying cause ${target}`);
+        expect(sc.notice).toContain(`${sent} → ${target}`);
+        expect(textOf(result)).toContain(`${sent} → ${target}`);
+      },
+    );
+
+    it.each([
+      ['C00-D49', 'C00-D48', undefined],
+      ['E00-E90', 'E00-E89', undefined],
+      ['F00-F99', 'F01-F99', undefined],
+      ['G00-G99', 'G00-G98', undefined],
+      ['J00-J99', 'J00-J98', undefined],
+      ['K00-K93', 'K00-K92', undefined],
+      ['K00-K95', 'K00-K92', undefined],
+      ['L00-L99', 'L00-L98', undefined],
+      ['O00-O9A', 'O00-O99', undefined],
+      ['U00-U85', 'U00-U99', undefined],
+      ['V01-Y98', 'V01-Y89', undefined],
+      ['V00-Y99', 'V01-Y89', undefined],
+      ['E00-E88', 'E00-E89', 'E89'],
+      ['H00-H57', 'H00-H59', 'H58-H59'],
+      ['H60-H93', 'H60-H95', 'H94-H95'],
+      ['N00-N98', 'N00-N99', 'N99'],
+    ] as const)(
+      'rewrites mcd_icd10 %s → %s in XML, effectiveQuery, and notice on D157',
+      async (sent, target, widened) => {
+        respondWith(FOUR_MEASURE_TABLE);
+        const result = await runToolContract(queryWonder, {
+          database: 'multiple_2018_2024',
+          mcd_icd10: sent,
+          year_range: { from: 2024, to: 2024 },
+        });
+        expect(result.isError).toBeFalsy();
+        const [xml] = sentRequests();
+        expect(values(xml!, 'F_D157.V13')).toEqual([target]);
+        expect(values(xml!, 'I_D157.V13')).toEqual([target]);
+        const sc = result.structuredContent as { effectiveQuery: string; notice?: string };
+        expect(sc.effectiveQuery).toContain(`any listed cause ${target}`);
+        expect(sc.notice).toContain(`${sent} → ${target}`);
+        if (widened) expect(sc.notice).toContain(widened);
+        expect(textOf(result)).toContain(`${sent} → ${target}`);
+      },
+    );
+
+    it('combines lowercase folding, en dash, and chapter rewrite on both cause finders', async () => {
+      respondWith(FOUR_MEASURE_TABLE);
+      const result = await runToolContract(queryWonder, {
+        database: 'multiple_2018_2024',
+        cause_icd10: 'j00\u2013j99',
+        mcd_icd10: 'o00\u2013o9a',
+        year_range: { from: 2024, to: 2024 },
+      });
+      expect(result.isError).toBeFalsy();
+      const [xml] = sentRequests();
+      expect(values(xml!, 'F_D157.V2')).toEqual(['J00-J98']);
+      expect(values(xml!, 'F_D157.V13')).toEqual(['O00-O99']);
+      const sc = result.structuredContent as { effectiveQuery: string; notice?: string };
+      expect(sc.effectiveQuery).toContain('underlying cause J00-J98');
+      expect(sc.effectiveQuery).toContain('any listed cause O00-O99');
+      expect(sc.notice).toContain('J00-J99 → J00-J98');
+      expect(sc.notice).toContain('O00-O9A → O00-O99');
+      expect(textOf(result)).toContain('J00-J99 → J00-J98');
+      expect(textOf(result)).toContain('O00-O9A → O00-O99');
+    });
+
+    it('deduplicates after rewriting so ["J00-J99","J00-J98"] sends one J00-J98', async () => {
+      respondWith(FOUR_MEASURE_TABLE);
+      const result = await runToolContract(queryWonder, {
+        database: 'underlying_2018_2024',
+        cause_icd10: ['J00-J99', 'J00-J98'],
+        year_range: { from: 2024, to: 2024 },
+      });
+      expect(result.isError).toBeFalsy();
+      const [xml] = sentRequests();
+      expect(values(xml!, 'F_D158.V2')).toEqual(['J00-J98']);
+      expect(values(xml!, 'I_D158.V2')).toEqual(['J00-J98']);
+      const sc = result.structuredContent as { effectiveQuery: string; notice?: string };
+      expect(sc.effectiveQuery).toContain('underlying cause J00-J98, ');
+      expect(sc.notice).toContain('J00-J99 → J00-J98');
+    });
+
+    it.each(['V01-Y98', 'V00-Y99'])(
+      'feeds rewritten %s (→ V01-Y89) into provisional lag withholding notices',
+      async (sent) => {
+        respondWith(FOUR_MEASURE_TABLE);
+        const result = await runToolContract(queryWonder, {
+          database: 'provisional',
+          cause_icd10: sent,
+        });
+        expect(result.isError).toBeFalsy();
+        const [xml] = sentRequests();
+        expect(values(xml!, 'F_D176.V2')).toEqual(['V01-Y89']);
+        const sc = result.structuredContent as { notice?: string };
+        expect(sc.notice).toContain('so the cause filter here misses them');
+        expect(sc.notice).toContain(`${sent} → V01-Y89`);
+        expect(textOf(result)).toContain(`${sent} → V01-Y89`);
+      },
+    );
+
+    it('passes non-chapter spans through and surfaces icd_chapter/icd_subchapter guidance on upstream rejection', async () => {
+      respondWith(
+        "<results><message>Invalid 'ICD-10 Codes' codes were found: 'X40-X44'. Check the Finder Tool for valid ICD-10 Codes codes.</message></results>",
+        500,
+      );
+      const result = await runToolContract(queryWonder, {
+        database: 'underlying_2018_2024',
+        cause_icd10: 'X40-X44',
+        year_range: { from: 2024, to: 2024 },
+      });
+      expect(result.isError).toBe(true);
+      expect(values(sentRequests()[0]!, 'F_D158.V2')).toEqual(['X40-X44']);
+      const err = errorOf(result);
+      expect(err.data.reason).toBe('invalid_query');
+      expect(err.message).toContain('icd_chapter');
+      expect(err.message).toContain('icd_subchapter');
+      expect(err.message).toContain('cause_code');
+      expect(textOf(result)).toContain('icd_chapter');
+      expect(textOf(result)).toContain('icd_subchapter');
+    });
+  });
+
+  describe('blank optional inputs (#113)', () => {
+    it('treats all blank optional WONDER inputs together identically to omitting them', async () => {
+      respondWith(FOUR_MEASURE_TABLE);
+      const blankResult = await runToolContract(queryWonder, {
+        database: '',
+        group_by: [''],
+        cause_icd10: ' ',
+        mcd_icd10: '\t',
+        sex: '',
+        age_groups: [' '],
+        year_range: { from: 2019, to: 2019 },
+      });
+      initWonderService();
+      const omittedResult = await runToolContract(queryWonder, {
+        year_range: { from: 2019, to: 2019 },
+      });
+
+      expect(blankResult.isError).toBeFalsy();
+      expect(omittedResult.isError).toBeFalsy();
+      const [blankXml, omittedXml] = sentRequests();
+      expect(blankXml).toBe(omittedXml);
+      expect(structuredOf(blankResult).effectiveQuery).toBe(
+        structuredOf(omittedResult).effectiveQuery,
+      );
+      expect(textOf(blankResult)).toBe(textOf(omittedResult));
+    });
+
+    it('drops blank entries from group_by and age_groups while keeping non-blank ones', async () => {
+      respondWith(THREE_MEASURE_TABLE);
+      const result = await runToolContract(queryWonder, {
+        database: '  ',
+        group_by: ['', 'sex', ' '],
+        age_groups: [' ', '25-34', ''],
+        sex: '  ',
+        year_range: { from: 2019, to: 2019 },
+      });
+      expect(result.isError).toBeFalsy();
+      const [xml] = sentRequests();
+      expect(values(xml!, 'B_1')).toEqual(['D76.V7']);
+      expect(values(xml!, 'B_2')).toEqual(['*None*']);
+      expect(values(xml!, 'V_D76.V5')).toEqual(['25-34']);
+      expect(values(xml!, 'V_D76.V7')).toEqual(['*All*']);
+    });
+
+    it('treats a blank string for group_by and age_groups as unset', async () => {
+      respondWith(FOUR_MEASURE_TABLE);
+      const result = await runToolContract(queryWonder, {
+        group_by: ' ',
+        age_groups: '',
+        year_range: { from: 2019, to: 2019 },
+      });
+      expect(result.isError).toBeFalsy();
+      const [xml] = sentRequests();
+      expect(values(xml!, 'B_1')).toEqual(['D76.V1-level1']);
+      expect(values(xml!, 'V_D76.V5')).toEqual(['*All*']);
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ['blank entry alone in cause_icd10 list', { cause_icd10: [''] }],
+      ['whitespace entry alone in cause_icd10 list', { cause_icd10: [' '] }],
+      ['blank entry beside code in cause_icd10 list', { cause_icd10: ['J00-J98', ''] }],
+      ['whitespace entry beside code in cause_icd10 list', { cause_icd10: ['J00-J98', ' '] }],
+      ['whitespace entry in mcd_icd10 list', { database: 'multiple_2018_2024', mcd_icd10: [' '] }],
+      ['unknown sex', { sex: 'other' }],
+      ['newline-delimited group_by', { group_by: 'year\nsex' }],
+    ])('continues to reject %s without a request', async (_label, input) => {
+      respondWith(FOUR_MEASURE_TABLE);
+      const result = await runToolContract(queryWonder, input);
+      expect(result.isError).toBe(true);
+      expect(errorOf(result).data.reason).toBe('invalid_arguments');
       expect(fetchSpy).not.toHaveBeenCalled();
     });
   });

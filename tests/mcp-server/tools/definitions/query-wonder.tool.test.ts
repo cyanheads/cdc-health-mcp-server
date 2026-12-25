@@ -8,7 +8,11 @@ import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { queryWonder } from '@/mcp-server/tools/definitions/query-wonder.tool.js';
-import { WONDER_DATABASE_SPECS, type WonderResult } from '@/services/wonder/types.js';
+import {
+  resetObservedFinalVintage,
+  type WonderResult,
+  wonderYearSpan,
+} from '@/services/wonder/types.js';
 import { contractError } from '../../../helpers/contract-error.js';
 import { contentText } from '../../../helpers/contract-text.js';
 import {
@@ -119,6 +123,8 @@ const fieldsStating = (pattern: RegExp) =>
 describe('cdc_query_wonder', () => {
   afterEach(() => {
     vi.clearAllMocks();
+    vi.useRealTimers();
+    resetObservedFinalVintage();
   });
 
   it('returns rows, database, caveats and suppressedCount', async () => {
@@ -174,6 +180,81 @@ describe('cdc_query_wonder', () => {
       expect.objectContaining({ database: 'multiple_1999_2020', mcdIcd10: ['J00-J98'] }),
       ctx.signal,
     );
+  });
+
+  it('passes showHiddenRows and echoes show_hidden_rows=true in effectiveQuery only when enabled', async () => {
+    mockQuery.mockResolvedValue({
+      ...sampleResult,
+      database: 'D158',
+      databaseTitle: 'Underlying Cause of Death, 2018-2025, Single Race',
+    });
+    const ctx = createMockContext({ errors: queryWonder.errors });
+    await queryWonder.handler(
+      queryWonder.input.parse({
+        database: 'underlying_2018_2024',
+        group_by: ['year'],
+        show_hidden_rows: true,
+      }),
+      ctx,
+    );
+
+    expect(mockQuery).toHaveBeenCalledWith(
+      expect.objectContaining({ database: 'underlying_2018_2024', showHiddenRows: true }),
+      ctx.signal,
+    );
+    expect(getEnrichment(ctx).effectiveQuery).toContain(
+      'D158 — Underlying Cause of Death, 2018-2025, Single Race',
+    );
+    expect(getEnrichment(ctx).effectiveQuery).toContain('show_hidden_rows=true');
+
+    const ctxDefault = createMockContext({ errors: queryWonder.errors });
+    await queryWonder.handler(
+      queryWonder.input.parse({ database: 'underlying_2018_2024', group_by: ['year'] }),
+      ctxDefault,
+    );
+    expect(getEnrichment(ctxDefault).effectiveQuery).not.toContain('show_hidden_rows');
+  });
+
+  it('never suggests show_hidden_rows in a hidden-rows notice for leading_causes or when already enabled', async () => {
+    mockQuery.mockResolvedValue({ ...sampleResult, messages: HIDDEN_ROW_MESSAGES });
+    const ctxLeading = createMockContext({ errors: queryWonder.errors });
+    await queryWonder.handler(
+      queryWonder.input.parse({ group_by: ['leading_causes'] }),
+      ctxLeading,
+    );
+    const leadingNotice = getEnrichment(ctxLeading).notice ?? '';
+    expect(leadingNotice).toContain(
+      'WONDER never returns zero-death or suppressed rows for leading_causes',
+    );
+    expect(leadingNotice).not.toContain('pass show_hidden_rows: true');
+
+    const ctxUnhidden = createMockContext({ errors: queryWonder.errors });
+    await queryWonder.handler(
+      queryWonder.input.parse({ group_by: ['year'], show_hidden_rows: true }),
+      ctxUnhidden,
+    );
+    expect(getEnrichment(ctxUnhidden).notice ?? '').not.toContain('pass show_hidden_rows: true');
+  });
+
+  it('notes that show_hidden_rows has no effect on leading_causes even when WONDER sends no hidden-rows message', async () => {
+    mockQuery.mockResolvedValue({
+      ...sampleResult,
+      messages: [
+        'When you group results by 15 Leading Causes, results are sorted by death count. Furthermore, total rows, zero rows, suppressed rows, and Percent of Total are not available.',
+      ],
+    });
+    const ctxLeading = createMockContext({ errors: queryWonder.errors });
+    await queryWonder.handler(
+      queryWonder.input.parse({ group_by: ['leading_causes'], show_hidden_rows: true }),
+      ctxLeading,
+    );
+    const notice = getEnrichment(ctxLeading).notice ?? '';
+    expect(notice).toContain('show_hidden_rows: true has no effect');
+    expect(notice).toContain('leading_causes');
+  });
+
+  it('documents month_start on stagedTable output description', () => {
+    expect(queryWonder.output.shape.stagedTable.description).toContain('month_start');
   });
 
   it('enriches with a human-readable query summary', async () => {
@@ -645,8 +726,8 @@ describe('cdc_query_wonder', () => {
   });
 
   describe('the provisional database’s reporting lag', () => {
-    /** The provisional database's last year: the current year, read at module load. */
-    const CURRENT_YEAR = WONDER_DATABASE_SPECS.provisional.lastYear;
+    /** The provisional database's last year: the current year, computed per call. */
+    const CURRENT_YEAR = wonderYearSpan('provisional').latestAvailableYear;
 
     async function noticeFor(input: Record<string, unknown>, result: Partial<WonderResult> = {}) {
       mockQuery.mockResolvedValue({ ...sampleResult, database: 'D176', ...result });
@@ -850,6 +931,33 @@ describe('cdc_query_wonder', () => {
           expect(notice).not.toContain('CDC withholds the cause');
         },
       );
+
+      it('suppresses the unhidden-zero warning on provisional leading_causes even when show_hidden_rows is true', async () => {
+        const notice = await noticeFor(
+          {
+            group_by: ['leading_causes'],
+            year_range: { from: 2026, to: 2026 },
+            show_hidden_rows: true,
+          },
+          { dataThrough: '2026-10-17' },
+        );
+        expect(notice).toContain('CDC withholds the cause');
+        expect(notice).not.toContain('withheld or none, not confirmed zero deaths');
+      });
+
+      it('adds the unhidden-zero warning on provisional cause groupings when show_hidden_rows is true', async () => {
+        const notice = await noticeFor(
+          {
+            group_by: ['icd_chapter'],
+            year_range: { from: 2026, to: 2026 },
+            show_hidden_rows: true,
+          },
+          { dataThrough: '2026-10-17' },
+        );
+        expect(notice).toContain(
+          'With show_hidden_rows enabled, strata covering time after May 2, 2026 return 0 deaths rather than "Suppressed" while their cause is withheld — a 0 there means withheld or none, not confirmed zero deaths.',
+        );
+      });
 
       it('adds no clause for years that end before the window', async () => {
         const notice = await noticeFor(
@@ -1272,19 +1380,38 @@ describe('cdc_query_wonder', () => {
       expect(() => queryWonder.input.parse({ database: 'natality' })).toThrow();
     });
 
-    it('publishes the union year bounds in the schema rather than one database’s span', () => {
+    it('publishes the minimum year in the schema and leaves the upper year bound to per-call validation', () => {
       /**
-       * The bounds have to reach the client as a plain numeric range — that is the whole
-       * reason the per-database span is enforced in the handler instead.
+       * Dropping `.max()` prevents a long-running process from pinning a startup-time upper bound
+       * in JSON Schema; the handler enforces each database's live upper bound per call.
        */
       const schema = z.toJSONSchema(queryWonder.input) as unknown as {
         properties: {
-          year_range: { properties: { from: { minimum: number }; to: { maximum: number } } };
+          year_range: {
+            properties: {
+              from: { minimum: number; maximum?: number };
+              to: { minimum: number; maximum?: number };
+            };
+          };
         };
       };
       const { from, to } = schema.properties.year_range.properties;
       expect(from.minimum).toBe(1999);
-      expect(to.maximum).toBe(new Date().getUTCFullYear());
+      expect(to.minimum).toBe(1999);
+      expect(from.maximum ?? Number.MAX_SAFE_INTEGER).toBe(Number.MAX_SAFE_INTEGER);
+      expect(to.maximum ?? Number.MAX_SAFE_INTEGER).toBe(Number.MAX_SAFE_INTEGER);
+    });
+
+    it('defaults show_hidden_rows to false and documents leading_causes and provisional window caveats', () => {
+      expect(queryWonder.input.parse({}).show_hidden_rows).toBe(false);
+      const description = queryWonder.input.shape.show_hidden_rows.description ?? '';
+      expect(description).toContain('leading_causes');
+      expect(description).toContain('provisional');
+      expect(description).toContain('24-week');
+      expect(queryWonder.input.shape.database.description).toContain(
+        '2018 through the latest final year',
+      );
+      expect(queryWonder.input.shape.database.description).not.toContain('2018–2024');
     });
 
     it('accepts an ICD-10 range for mcd_icd10 and rejects a malformed one', () => {
@@ -1503,6 +1630,46 @@ describe('cdc_query_wonder', () => {
        * nothing — a death falls in exactly one age group.
        */
       expect(queryWonder.input.shape.age_groups.description).toContain('any of the listed');
+    });
+
+    it('keeps advertised JSON Schema defaults and descriptions intact after blank-input wrapping', () => {
+      const schema = z.toJSONSchema(queryWonder.input) as unknown as {
+        properties: {
+          database: { default?: unknown; description?: string; enum?: string[] };
+          sex: { default?: unknown; description?: string; enum?: string[] };
+          group_by: {
+            default?: unknown;
+            description?: string;
+            minItems?: number;
+            maxItems?: number;
+          };
+          age_groups: { description?: string; items?: { enum?: string[] } };
+          cause_icd10: { anyOf: { const?: string; pattern?: string }[] };
+          mcd_icd10: { anyOf: { const?: string; pattern?: string }[] };
+        };
+      };
+      expect(schema.properties.database.default).toBe('underlying_1999_2020');
+      expect(schema.properties.database.description).toBeTruthy();
+      expect(schema.properties.sex.default).toBe('all');
+      expect(schema.properties.sex.description).toBe('Filter by sex.');
+      expect(schema.properties.group_by.default).toEqual(['year']);
+      expect(schema.properties.group_by.minItems).toBe(1);
+      expect(schema.properties.group_by.maxItems).toBe(4);
+      expect(schema.properties.group_by.description).toBeTruthy();
+      expect(schema.properties.age_groups.description).toBeTruthy();
+      expect((schema as { required?: string[] }).required ?? []).not.toContain('age_groups');
+      expect(schema.properties.cause_icd10.anyOf[0]).toEqual({
+        type: 'string',
+        const: '',
+        description: 'Empty string omits the filter.',
+      });
+      expect(schema.properties.mcd_icd10.anyOf[0]).toEqual({
+        type: 'string',
+        const: '',
+        description: 'Empty string omits the filter.',
+      });
+      const causePattern = schema.properties.cause_icd10.anyOf.find((b) => b.pattern)?.pattern;
+      expect(causePattern).toContain('O00-O9A');
     });
   });
 

@@ -7,11 +7,14 @@
  * @module tests/services/wonder/types
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   groupingValueCounts,
   hiddenRowsKind,
   reachesLagWithheldCause,
+  recordFinalVintage,
+  resetObservedFinalVintage,
+  rewriteChapterRange,
   WONDER_CAUSE_GROUPINGS,
   WONDER_DATABASES,
   WONDER_GROUP_BY,
@@ -19,6 +22,7 @@ import {
   WONDER_MAX_TABLE_ROWS,
   type WonderDatabase,
   type WonderGroupBy,
+  wonderYearSpan,
 } from '@/services/wonder/types.js';
 import { expectLinearDoublings, fill } from '../../helpers/cpu-cost.js';
 
@@ -47,11 +51,16 @@ describe('groupingValueCounts', () => {
    * Each dimension's ceiling on every database with no filter narrowing it, written out from the
    * request forms, the database spans, and the sub-chapter counts CDC returned over each span.
    */
+  afterEach(() => {
+    vi.useRealTimers();
+    resetObservedFinalVintage();
+  });
+
   const UNFILTERED: Record<WonderDatabase, Record<WonderGroupBy, number>> = {
     underlying_1999_2020: finalDatabase(22, 4),
     multiple_1999_2020: finalDatabase(22, 4),
-    underlying_2018_2024: finalDatabase(7, 7),
-    multiple_2018_2024: finalDatabase(7, 7),
+    underlying_2018_2024: finalDatabase(8, 7),
+    multiple_2018_2024: finalDatabase(8, 7),
     // The withheld-cause row is one value more in the chapter and 113-cause lists.
     provisional: { ...finalDatabase(provisionalYears, 7), icd_chapter: 21, cause_113: 138 },
   };
@@ -157,6 +166,79 @@ describe('groupingValueCounts', () => {
       { dimension: 'icd_chapter', values: 20 },
       { dimension: 'month', values: 264 },
     ]);
+  });
+
+  it('tracks the live UTC year for provisional and raises icd_subchapter when showHiddenRows is true', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2028-03-01T00:00:00Z'));
+    expect(groupingValueCounts({ database: 'provisional', groupBy: ['year'] })).toEqual([
+      { dimension: 'year', values: 11 },
+    ]);
+    // Unreleased 2026/2027 final years do not raise D158's row bound until observed.
+    expect(
+      groupingValueCounts({
+        database: 'underlying_2018_2024',
+        groupBy: ['year', 'race', 'icd_subchapter'],
+      }).reduce((p, { values }) => p * values, 1),
+    ).toBe(9_912);
+    // With showHiddenRows: true, icd_subchapter rises to 179 on final DBs (10,024 > 10,000) and 180 on provisional.
+    expect(
+      groupingValueCounts({
+        database: 'underlying_2018_2024',
+        groupBy: ['year', 'race', 'icd_subchapter'],
+        showHiddenRows: true,
+      }),
+    ).toEqual([
+      { dimension: 'year', values: 8 },
+      { dimension: 'race', values: 7 },
+      { dimension: 'icd_subchapter', values: 179 },
+    ]);
+    expect(
+      groupingValueCounts({
+        database: 'provisional',
+        groupBy: ['icd_subchapter'],
+        showHiddenRows: true,
+      }),
+    ).toEqual([{ dimension: 'icd_subchapter', values: 180 }]);
+  });
+
+  it('advances D158/D157 default years and groupingValueCounts monotonically when a newer final vintage is observed', () => {
+    const now2027 = new Date('2027-06-01T00:00:00Z');
+    // Before observing 2026: maxRequestedYear is 2026 (2027 - 1), latestAvailableYear stays 2025.
+    expect(wonderYearSpan('underlying_2018_2024', now2027)).toEqual({
+      firstYear: 2018,
+      latestAvailableYear: 2025,
+      maxRequestedYear: 2026,
+    });
+
+    // Observing a newer final vintage raises latestAvailableYear for D158 and D157 only.
+    recordFinalVintage(2026);
+    expect(wonderYearSpan('underlying_2018_2024', now2027)).toEqual({
+      firstYear: 2018,
+      latestAvailableYear: 2026,
+      maxRequestedYear: 2026,
+    });
+    expect(wonderYearSpan('multiple_2018_2024', now2027)).toEqual({
+      firstYear: 2018,
+      latestAvailableYear: 2026,
+      maxRequestedYear: 2026,
+    });
+    expect(wonderYearSpan('underlying_1999_2020', now2027)).toEqual({
+      firstYear: 1999,
+      latestAvailableYear: 2020,
+      maxRequestedYear: 2020,
+    });
+    expect(
+      groupingValueCounts({
+        database: 'underlying_2018_2024',
+        groupBy: ['year', 'race', 'icd_subchapter'],
+      }).reduce((p, { values }) => p * values, 1),
+    ).toBe(11_151);
+
+    // Older or non-integer values never lower the observed vintage.
+    recordFinalVintage(2024);
+    recordFinalVintage(2027.5);
+    expect(wonderYearSpan('underlying_2018_2024', now2027).latestAvailableYear).toBe(2026);
   });
 
   it('names the groupings that partition deaths by underlying cause', () => {
@@ -293,5 +375,81 @@ describe('hiddenRowsKind', () => {
     it('stays linear across the full 64× span on a long digit run', () => {
       expectLinear((n) => '1'.repeat(n), 320_000);
     });
+  });
+});
+
+describe('rewriteChapterRange', () => {
+  it.each([
+    ['C00-D49', 'C00-D48'],
+    ['E00-E89', 'E00-E88'],
+    ['E00-E90', 'E00-E88'],
+    ['F00-F99', 'F01-F99'],
+    ['G00-G99', 'G00-G98'],
+    ['H00-H59', 'H00-H57'],
+    ['H60-H95', 'H60-H93'],
+    ['J00-J99', 'J00-J98'],
+    ['K00-K93', 'K00-K92'],
+    ['K00-K95', 'K00-K92'],
+    ['L00-L99', 'L00-L98'],
+    ['N00-N99', 'N00-N98'],
+    ['O00-O9A', 'O00-O99'],
+    ['U00-U85', 'U00-U99'],
+    ['V01-Y98', 'V01-Y89'],
+    ['V00-Y99', 'V01-Y89'],
+  ] as const)('rewrites published chapter %s → %s on the underlying finder', (sent, target) => {
+    expect(rewriteChapterRange(sent, 'underlying')).toEqual({ target });
+  });
+
+  it.each([
+    ['C00-D49', 'C00-D48'],
+    ['E00-E90', 'E00-E89'],
+    ['F00-F99', 'F01-F99'],
+    ['G00-G99', 'G00-G98'],
+    ['J00-J99', 'J00-J98'],
+    ['K00-K93', 'K00-K92'],
+    ['K00-K95', 'K00-K92'],
+    ['L00-L99', 'L00-L98'],
+    ['O00-O9A', 'O00-O99'],
+    ['U00-U85', 'U00-U99'],
+    ['V01-Y98', 'V01-Y89'],
+    ['V00-Y99', 'V01-Y89'],
+  ] as const)('rewrites published chapter %s → %s on the multiple-cause finder', (sent, target) => {
+    expect(rewriteChapterRange(sent, 'multiple')).toEqual({ target });
+  });
+
+  it.each([
+    ['E00-E88', 'E00-E89', 'E89'],
+    ['H00-H57', 'H00-H59', 'H58-H59'],
+    ['H60-H93', 'H60-H95', 'H94-H95'],
+    ['N00-N98', 'N00-N99', 'N99'],
+  ] as const)(
+    'widens UCD chapter %s → %s on the multiple-cause finder, naming added %s',
+    (sent, target, widenedCodes) => {
+      expect(rewriteChapterRange(sent, 'multiple')).toEqual({ target, widenedCodes });
+      expect(rewriteChapterRange(sent, 'underlying')).toBeUndefined();
+    },
+  );
+
+  it.each([
+    // Accepted as sent on multiple-cause finder
+    ['E00-E89', 'multiple'],
+    ['H00-H59', 'multiple'],
+    ['H60-H95', 'multiple'],
+    ['N00-N99', 'multiple'],
+    // Valid WONDER nodes (never rewritten)
+    ['A00-B99', 'underlying'],
+    ['J09-J18', 'underlying'],
+    ['C00-C97', 'underlying'],
+    ['U00-U49', 'underlying'],
+    ['S00-T98', 'multiple'],
+    // Non-chapter spans (deliberately rejected upstream)
+    ['X40-X44', 'underlying'],
+    ['J12-J18', 'underlying'],
+    ['K70-K74', 'underlying'],
+    ['C00-C96', 'underlying'],
+    ['S00-T88', 'multiple'],
+    ['S00-T88', 'underlying'],
+  ] as const)('leaves %s untouched on the %s finder', (code, finder) => {
+    expect(rewriteChapterRange(code, finder)).toBeUndefined();
   });
 });
