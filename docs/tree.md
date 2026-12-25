@@ -1,6 +1,6 @@
 # cdc-health-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 00:41:05
+Generated on: 2026-12-25 10:10:50
 
 ```text
 cdc-health-mcp-server/
@@ -28,6 +28,7 @@ cdc-health-mcp-server/
 │   ├── 0.10.x/
 │   ├── 0.11.x/
 │   ├── 0.12.x/
+│   ├── 0.13.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
@@ -163,12 +164,12 @@ cdc-health-mcp-server/
 │   │   │       ├── dataset-detail.resource.ts
 │   │   │       └── datasets.resource.ts
 │   │   ├── schemas/
+│   │   │   ├── blank-as-unset.ts
 │   │   │   ├── case-normalized-string.ts
 │   │   │   └── dataset-id.ts
 │   │   └── tools/
 │   │       ├── definitions/
 │   │       │   ├── dataframe-describe.tool.ts
-│   │       │   ├── dataframe-diagnostic.ts
 │   │       │   ├── dataframe-query.tool.ts
 │   │       │   ├── discover-datasets.tool.ts
 │   │       │   ├── get-dataset-schema.tool.ts
@@ -200,19 +201,27 @@ cdc-health-mcp-server/
 │   │   └── server-config.test.ts
 │   ├── fixtures/
 │   │   └── wonder/
+│   │       ├── d157-by-year-2018-2025.response.xml
 │   │       ├── d157-injury-intent-2023.response.xml
 │   │       ├── d158-a82-2018-2024-both-hidden.response.xml
 │   │       ├── d158-a82-2021-suppressed-rows-hidden.response.xml
+│   │       ├── d158-a82-by-year-unhidden.response.xml
+│   │       ├── d158-by-year-2018-2025.response.xml
 │   │       ├── d158-duplicate-race-group-by.response.xml
+│   │       ├── d158-icd-subchapter-unhidden.response.xml
 │   │       ├── d158-leading-causes-2023.response.xml
+│   │       ├── d158-leading-causes-narrow-unhidden.response.xml
 │   │       ├── d158-race-age-c00-2024.response.xml
+│   │       ├── d158-year-2026-error.response.xml
 │   │       ├── d176-2025-2026-partial-year.response.xml
 │   │       ├── d176-hispanic-origin-2025.response.xml
 │   │       ├── d176-icd-chapter-2026-lag.response.xml
 │   │       ├── d176-icd-subchapter-all-years.response.xml
+│   │       ├── d176-icd-subchapter-unhidden.response.xml
 │   │       ├── d176-month-2026.response.xml
 │   │       ├── d176-overdose-2025-2026-lag.response.xml
 │   │       ├── d176-withheld-cause-all-years.response.xml
+│   │       ├── d176-x72-ages-1-14-2026-month-unhidden.response.xml
 │   │       ├── d76-c61-female-2019-zero-rows-hidden.response.xml
 │   │       ├── d76-icd-chapter-2019.response.xml
 │   │       ├── d76-icd-chapter-and-subchapter.response.xml
@@ -243,6 +252,7 @@ cdc-health-mcp-server/
 │   │   │       ├── datasets-edge.resource.test.ts
 │   │   │       └── datasets.resource.test.ts
 │   │   ├── schemas/
+│   │   │   ├── blank-as-unset.test.ts
 │   │   │   └── case-normalized-string.test.ts
 │   │   └── tools/
 │   │       ├── definitions/
@@ -291,10 +301,11 @@ cdc-health-mcp-server/
 │   │       ├── xml-builder.test.ts
 │   │       └── xml-parser.test.ts
 │   ├── tools/
-│   └── utils/
-│       ├── markdown.test.ts
-│       ├── text.test.ts
-│       └── vocabulary.test.ts
+│   ├── utils/
+│   │   ├── markdown.test.ts
+│   │   ├── text.test.ts
+│   │   └── vocabulary.test.ts
+│   └── index.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes
@@ -318,6 +329,7 @@ cdc-health-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
