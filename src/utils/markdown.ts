@@ -236,6 +236,52 @@ export function markdownTableCodeSpan(value: string): string {
 }
 
 /**
+ * True when a stored string value would lose edge whitespace, line breaks, or visibility as an
+ * empty string if rendered through {@link escapeTableCell}.
+ */
+export function needsLiteralCodeSpan(value: string): boolean {
+  return value === '' || value.trim() !== value || /[\r\n]/.test(value);
+}
+
+/**
+ * Render an upstream string value in a Markdown table cell without losing edge whitespace,
+ * line breaks, or an empty string: values that would be altered by {@link escapeTableCell}
+ * render as a JSON string inside a table code span (`` `"Census "` ``, `` `""` ``); every
+ * other string renders via {@link escapeTableCell}.
+ */
+export function formatLiteralTableCell(value: string): string {
+  return needsLiteralCodeSpan(value)
+    ? markdownTableCodeSpan(JSON.stringify(value))
+    : escapeTableCell(value);
+}
+
+/**
+ * Render a stored value as a table code span (e.g. a comma-separated list of column values in
+ * a schema table): values with edge whitespace, line breaks, or `""` are JSON-encoded so the
+ * stored form stays visible; every other value renders verbatim inside the code span.
+ */
+export function formatTableValueCodeSpan(value: string): string {
+  return needsLiteralCodeSpan(value)
+    ? markdownTableCodeSpan(JSON.stringify(value))
+    : markdownTableCodeSpan(value);
+}
+
+/**
+ * Render prose inside a Markdown table cell while preserving publisher line breaks as `<br>`:
+ * trims outer ends, splits on `\r\n`/`\r`/`\n`, trims and escapes each line via
+ * {@link escapeMarkdownText}, and joins with `<br>` (so blank interior lines become `<br><br>`
+ * and literal `<br>` in the source escapes to `\<br>`). Returns `''` for whitespace-only input.
+ */
+export function formatMultilineTableCell(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed === '') return '';
+  return trimmed
+    .split(LINE_ENDING)
+    .map((line) => escapeMarkdownText(line.trim()))
+    .join('<br>');
+}
+
+/**
  * Render text as a blockquote whose every line is quoted and escaped. The text is split on the
  * line endings {@link escapeMarkdownText} flattens, so a line break inside a caller's value — a
  * blank line especially — cannot end the quote and let what follows render as a heading or a

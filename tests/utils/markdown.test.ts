@@ -9,9 +9,13 @@ import { describe, expect, it } from 'vitest';
 import {
   escapeMarkdownText,
   escapeTableCell,
+  formatLiteralTableCell,
+  formatMultilineTableCell,
+  formatTableValueCodeSpan,
   markdownBlockquote,
   markdownCodeSpan,
   markdownTableCodeSpan,
+  needsLiteralCodeSpan,
 } from '@/utils/markdown.js';
 import { expectLinearCost } from '../helpers/cpu-cost.js';
 import {
@@ -313,6 +317,51 @@ describe('markdownTableCodeSpan', () => {
       `| a | b |\n| --- | --- |\n| ${markdownTableCodeSpan('x|y`z')} | end |`,
     );
     expect(renderedCells(html)).toEqual(['<code>x|y`z</code>', 'end']);
+  });
+});
+
+describe('formatLiteralTableCell and formatTableValueCodeSpan (#103, #108)', () => {
+  it.each(['', 'Census ', ' leading', '\u00a0nbsp', 'Update, Reye\nSyndrome', 'a\r\nb', 'a|b`c '])(
+    'renders altered stored value %j as a JSON code span in one cell',
+    (value) => {
+      expect(needsLiteralCodeSpan(value)).toBe(true);
+      const html = renderMarkdown(
+        `| v | end |\n| --- | --- |\n| ${formatLiteralTableCell(value)} | end |`,
+      );
+      const cells = renderedCells(html);
+      expect(cells).toHaveLength(2);
+      expect(cells[1]).toBe('end');
+      const code = cells[0]?.match(/^<code>([\s\S]*)<\/code>$/)?.[1];
+      expect(code).toBeDefined();
+      expect(readBack(code ?? '')).toBe(JSON.stringify(value));
+      expect(strayElements(cells[0] ?? '', ['code'])).toEqual([]);
+      expect(formatTableValueCodeSpan(value)).toBe(formatLiteralTableCell(value));
+    },
+  );
+
+  it('leaves plain stored values bare in formatLiteralTableCell and code-spanned in formatTableValueCodeSpan', () => {
+    expect(needsLiteralCodeSpan('Census')).toBe(false);
+    expect(formatLiteralTableCell('Census')).toBe('Census');
+    expect(formatLiteralTableCell('DTP, DTaP, or DT')).toBe('DTP, DTaP, or DT');
+    expect(formatTableValueCodeSpan('DTP, DTaP, or DT')).toBe('`DTP, DTaP, or DT`');
+  });
+});
+
+describe('formatMultilineTableCell (#103)', () => {
+  it('joins lines with <br> while escaping literal <br> and preserving blank lines', () => {
+    const src = 'Line 1\n"Admin" = Date \n\nLiteral <br> tag';
+    const cell = formatMultilineTableCell(src);
+    expect(cell).toBe('Line 1<br>"Admin" = Date<br><br>Literal \\<br> tag');
+    const html = renderMarkdown(`| d | end |\n| --- | --- |\n| ${cell} | end |`);
+    const cells = renderedCells(html);
+    expect(cells).toHaveLength(2);
+    expect(cells[0]).toContain('<br>');
+    expect(cells[0]).toContain('<br><br>');
+    expect(cells[0]).toContain('&lt;br&gt;');
+  });
+
+  it('returns empty string for whitespace-only prose', () => {
+    expect(formatMultilineTableCell('   \n\t  ')).toBe('');
   });
 });
 
