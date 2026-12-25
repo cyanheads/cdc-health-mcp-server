@@ -31,6 +31,7 @@ await createApp({
    * wins when it carries a meaningful value.
    */
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
 
   landing: { requireAuth: false },
   setup(core) {
