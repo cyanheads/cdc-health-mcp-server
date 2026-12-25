@@ -7,7 +7,7 @@
 
 import { readFileSync } from 'node:fs';
 import type { Context } from '@cyanheads/mcp-ts-core';
-import type { DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
+import { CANVAS_IDENTIFIER_REGEX, type DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,6 +25,7 @@ import {
   shareTenantStore,
   stageWonderTable,
 } from '../../../helpers/staging-canvas.js';
+import { listToolsBody } from '../../../helpers/tools-list.js';
 
 const CHAPTER_SUBCHAPTER = readFileSync(
   new URL('../../../fixtures/wonder/d76-icd-chapter-and-subchapter.response.xml', import.meta.url),
@@ -230,5 +231,98 @@ describe('cdc_dataframe_describe', () => {
     expect(result.isError).toBe(true);
     expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
     expect(error.data.reason).toBe('invalid_arguments');
+  });
+
+  it.each([
+    ['empty string', ''],
+    ['single space', ' '],
+    ['tabs and newline', '\t\n'],
+    ['null', null],
+  ])('treats table=%s as unset and lists every staged table', async (_label, table) => {
+    const chapters = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
+    const years = await stageWonderTable(numberedWonderTable(150), ['year']);
+
+    const { result, sc } = await describeTables({ table });
+
+    expect(result.isError).toBeFalsy();
+    expect(sc.tables.map((t) => t.name).sort()).toEqual([chapters, years].sort());
+    const shown = readBack(renderMarkdown(contentText(result)));
+    expect(shown).toContain(chapters);
+    expect(shown).toContain(years);
+  });
+
+  it('treats blank table as unset with the empty notice when nothing is staged', async () => {
+    const { result, sc } = await describeTables({ table: '   ' });
+
+    expect(result.isError).toBeFalsy();
+    expect(sc).toEqual({ tables: [], notice: NOTHING_STAGED });
+  });
+
+  it.each([' wonder_abc ', '123bad', 'wonder-gone', 42])(
+    'still rejects nonblank invalid table=%j',
+    async (table) => {
+      const { result } = await describeTables({ table });
+      const error = (result.structuredContent as { error: ToolError }).error;
+
+      expect(result.isError).toBe(true);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data.reason).toBe('invalid_arguments');
+    },
+  );
+
+  it('keeps the advertised tools/list JSON Schema for table unchanged', async () => {
+    const body = JSON.parse(await listToolsBody([dataframeDescribe])) as {
+      result: {
+        tools: Array<{
+          inputSchema: {
+            properties: { table: { type: string; pattern: string; description: string } };
+            required?: string[];
+          };
+        }>;
+      };
+    };
+    const schema = body.result.tools[0]?.inputSchema;
+    expect(schema?.required).toBeUndefined();
+    expect(schema?.properties.table).toEqual({
+      type: 'string',
+      pattern: CANVAS_IDENTIFIER_REGEX.source,
+      description:
+        'A table name as cdc_query_wonder returned it in stagedTable, e.g. "wonder_k3x9q2m7ab". Omit to list every staged table.',
+    });
+  });
+
+  it('reports month_start with type DATE right after month on a staged month table', async () => {
+    const months = [
+      'Jan.',
+      'Feb.',
+      'Mar.',
+      'Apr.',
+      'May',
+      'Jun.',
+      'Jul.',
+      'Aug.',
+      'Sep.',
+      'Oct.',
+      'Nov.',
+      'Dec.',
+    ];
+    const rows = Array.from({ length: 120 }, (_, i) => {
+      const year = 2015 + Math.floor(i / 12);
+      const label = `${months[i % 12]}, ${year}`;
+      return `<r><c l="${label}"/><c v="${100 + i}"/><c v="Not Applicable"/><c v="Not Applicable"/><c v="Not Applicable"/></r>`;
+    });
+    const body = `<page><data-table>${rows.join('')}</data-table></page>`;
+    const name = await stageWonderTable(body, ['month']);
+
+    const { result, sc } = await describeTables({ table: name });
+
+    expect(result.isError).toBeFalsy();
+    expect(sc.tables[0]?.columns.slice(0, 2)).toEqual([
+      { name: 'month', type: 'VARCHAR' },
+      { name: 'month_start', type: 'DATE' },
+    ]);
+    const shown = readBack(renderMarkdown(contentText(result)));
+    expect(shown).toContain('month VARCHAR');
+    expect(shown).toContain('month_start DATE');
   });
 });

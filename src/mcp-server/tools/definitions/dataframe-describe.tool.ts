@@ -7,6 +7,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CANVAS_IDENTIFIER_REGEX } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { blankAsUndefined } from '@/mcp-server/schemas/blank-as-unset.js';
 import { liveCanvas } from '@/services/canvas-accessor.js';
 import { MAX_STAGED_TABLES } from '@/services/wonder/staged-table.js';
 import { markdownCodeSpan } from '@/utils/markdown.js';
@@ -17,7 +18,7 @@ const ColumnSchema = z
     type: z
       .string()
       .describe(
-        'Column type: VARCHAR for dimension labels, cause_code, and the _status columns; INTEGER for cause_level; DOUBLE for deaths, population, rates, and interval bounds.',
+        'Column type: VARCHAR for dimension labels, cause_code, and the _status columns; DATE for month_start (on month tables); INTEGER for cause_level; DOUBLE for deaths, population, rates, and interval bounds.',
       ),
   })
   .describe('One column of a staged table.');
@@ -40,7 +41,7 @@ const TableSchema = z
 
 export const dataframeDescribe = tool('cdc_dataframe_describe', {
   title: 'Describe Staged WONDER Tables',
-  description: `List the tables cdc_query_wonder has staged on this server for SQL, each with its row count, its columns and their types, and when it is dropped. cdc_query_wonder stages the whole WONDER table when a call at offset 0 leaves rows past the page it returns, and names it in stagedTable. A staged table holds the columns of the inline rows in CDC's row order, then a <measure>_status column for each measure — the token CDC returned in place of the value ("Suppressed", "Unreliable", "Not Applicable"), null where the value is a number. Dimension columns are text, so a year compares as '2024'. Pass table to describe one table. A table is dropped an hour after the last query that read it, or earlier, earliest-expiring first, once ${MAX_STAGED_TABLES} are staged, and the list can include tables other sessions on this server staged.`,
+  description: `List the tables cdc_query_wonder has staged on this server for SQL, each with its row count, its columns and their types, and when it is dropped. cdc_query_wonder stages the whole WONDER table when a call at offset 0 leaves rows past the page it returns, and names it in stagedTable. A staged table holds the columns of the inline rows in CDC's row order, then a <measure>_status column for each measure — the token CDC returned in place of the value ("Suppressed", "Unreliable", "Not Applicable"), null where the value is a number. Dimension columns are text; provisional year and month labels carry a suffix for whichever years remain provisional, so match them with LIKE (e.g. year LIKE '2026%', month LIKE '%, 2026%'). Tables grouped by month also stage a DATE column month_start right after month (NULL for 'Not Stated'). Pass table to describe one table. A table is dropped an hour after the last query that read it, or earlier, earliest-expiring first, once ${MAX_STAGED_TABLES} are staged, and the list can include tables other sessions on this server staged.`,
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -54,13 +55,9 @@ export const dataframeDescribe = tool('cdc_dataframe_describe', {
   ],
 
   input: z.object({
-    table: z
-      .string()
-      .regex(CANVAS_IDENTIFIER_REGEX)
-      .optional()
-      .describe(
-        'A table name as cdc_query_wonder returned it in stagedTable, e.g. "wonder_k3x9q2m7ab". Omit to list every staged table.',
-      ),
+    table: blankAsUndefined(z.string().regex(CANVAS_IDENTIFIER_REGEX).optional()).describe(
+      'A table name as cdc_query_wonder returned it in stagedTable, e.g. "wonder_k3x9q2m7ab". Omit to list every staged table.',
+    ),
   }),
 
   output: z.object({

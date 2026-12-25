@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import { assertValidIdentifier, type DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { stagedTable } from '@/services/wonder/staged-table.js';
+import { parseMonthStart, stagedTable } from '@/services/wonder/staged-table.js';
 import {
   WONDER_GROUP_BY,
   type WonderGroupBy,
@@ -18,6 +18,7 @@ import {
   type WonderResult,
 } from '@/services/wonder/types.js';
 import { getWonderService, initWonderService } from '@/services/wonder/wonder-service.js';
+import { expectLinearDoublings, fill } from '../../helpers/cpu-cost.js';
 import { createStagingCanvas, disposeStagingCanvas } from '../../helpers/staging-canvas.js';
 
 const fixture = (name: string): string =>
@@ -153,11 +154,109 @@ describe('stagedTable', () => {
 
     assertValidIdentifier(table.name, 'table');
     for (const column of table.schema) assertValidIdentifier(column.name, 'column');
-    expect(table.schema).toHaveLength(Object.keys(row).length + STATUS_COLUMNS.length);
+    // WONDER_GROUP_BY includes `month`, so stagedTable adds `month_start` (DATE) right after it.
+    expect(table.schema).toHaveLength(Object.keys(row).length + 1 + STATUS_COLUMNS.length);
+    const monthIndex = table.schema.findIndex((c) => c.name === 'month');
+    expect(table.schema[monthIndex + 1]).toEqual({ name: 'month_start', type: 'DATE' });
   });
 
   it('refuses an empty table, which has no row to read the columns from', () => {
     expect(() => stagedTable([], [])).toThrow('at least one row');
+  });
+
+  it('inserts a DATE month_start column immediately after month and keeps month verbatim', async () => {
+    const d76 = await parsed('d76-year-month-2019.response.xml', ['year', 'month']);
+    const d76Table = stagedTable(d76.rows, d76.cellNotes);
+    expect(d76Table.schema.slice(0, 3)).toEqual([
+      { name: 'year', type: 'VARCHAR' },
+      { name: 'month', type: 'VARCHAR' },
+      { name: 'month_start', type: 'DATE' },
+    ]);
+    expect(d76Table.rows[0]?.month).toBe('Jan., 2019');
+    expect(d76Table.rows[0]?.month_start).toBe('2019-01-01');
+    expect(d76Table.rows[4]?.month).toBe('May, 2019');
+    expect(d76Table.rows[4]?.month_start).toBe('2019-05-01');
+    expect(d76Table.rows[11]?.month).toBe('Dec., 2019');
+    expect(d76Table.rows[11]?.month_start).toBe('2019-12-01');
+    for (const row of d76Table.rows) {
+      expect(Object.keys(row)).toEqual(d76Table.schema.map((column) => column.name));
+    }
+
+    const d176 = await parsed('d176-month-2026.response.xml', ['month'], {
+      database: 'provisional',
+    });
+    const d176Table = stagedTable(d176.rows, d176.cellNotes);
+    expect(d176Table.schema.slice(0, 2)).toEqual([
+      { name: 'month', type: 'VARCHAR' },
+      { name: 'month_start', type: 'DATE' },
+    ]);
+    expect(d176Table.rows[0]?.month).toBe('Jan., 2026 (provisional)');
+    expect(d176Table.rows[0]?.month_start).toBe('2026-01-01');
+    expect(d176Table.rows[4]?.month).toBe('May., 2026 (provisional and partial)');
+    expect(d176Table.rows[4]?.month_start).toBe('2026-05-01');
+  });
+
+  it('parses all month spellings and returns null for Not Stated or unparseable labels', () => {
+    const cases: [string | null, string | null][] = [
+      ['Jan., 2025', '2025-01-01'],
+      ['Feb., 2024', '2024-02-01'],
+      ['Mar., 2025', '2025-03-01'],
+      ['Apr., 2025', '2025-04-01'],
+      ['May, 2018', '2018-05-01'],
+      ['May., 2025', '2025-05-01'],
+      ['May., 2026 (provisional)', '2026-05-01'],
+      ['May., 2026 (provisional and partial)', '2026-05-01'],
+      ['Jun., 2025', '2025-06-01'],
+      ['June, 2018', '2018-06-01'],
+      ['Jul., 2025', '2025-07-01'],
+      ['July, 2018', '2018-07-01'],
+      ['Aug., 2025', '2025-08-01'],
+      ['Sep., 2025', '2025-09-01'],
+      ['Sept., 2025', '2025-09-01'],
+      ['Sept, 2025', '2025-09-01'],
+      ['Oct., 2025', '2025-10-01'],
+      ['Nov., 2025', '2025-11-01'],
+      ['Dec., 2025', '2025-12-01'],
+      ['January, 2020', '2020-01-01'],
+      ['february, 2024', '2024-02-01'],
+      ['MARCH., 2021', '2021-03-01'],
+      ['April, 2022', '2022-04-01'],
+      ['August, 2023', '2023-08-01'],
+      ['September, 2024 (provisional)', '2024-09-01'],
+      ['October, 2024', '2024-10-01'],
+      ['November, 2024', '2024-11-01'],
+      ['December, 2024', '2024-12-01'],
+      ['Not Stated', null],
+      ['', null],
+      ['Unknown', null],
+      ['Jan., 20250', null],
+      ['Jan.., 2025', null],
+      ['Jan., 25', null],
+      ['2025-01', null],
+      ['Foo., 2025', null],
+      ['JanuaryX, 2025', null],
+      ['constructor, 2025', null],
+      [null, null],
+    ];
+    const table = stagedTable(
+      cases.map(([month]) => ({ month, deaths: 10 })),
+      [],
+    );
+    expect(table.rows.map((row) => [row.month, row.month_start])).toEqual(cases);
+  });
+
+  describe('parseMonthStart timing', () => {
+    it.each<[string, (n: number) => string]>([
+      ['long leading whitespace', (n) => `${fill(' ', n)}Jan., 2025`],
+      ['long alpha prefix without comma', (n) => fill('a', n)],
+      ['month followed by many spaces without comma', (n) => `January${fill(' ', n)}`],
+      ['month and comma followed by many spaces', (n) => `Jan.,${fill(' ', n)}`],
+      ['valid label with a long suffix', (n) => `Jan., 2025 ${fill('(provisional) ', n)}`],
+    ])(
+      'stays linear on %s',
+      (_label, build) => expectLinearDoublings(build, 320_000, parseMonthStart, 50),
+      0,
+    );
   });
 });
 
@@ -206,5 +305,53 @@ describe('stagedTable on a real canvas', () => {
     const [described] = await instance.describe({ tableName: table.name });
     expect(described?.columns.find((c) => c.name === 'cause_level')?.engineType).toBe('INTEGER');
     expect(described?.columns.find((c) => c.name === 'deaths_status')?.engineType).toBe('VARCHAR');
+  });
+
+  it('registers month_start as DATE and supports chronological sorting, monthname, date filters, and leap-year day counts', async () => {
+    const table = stagedTable(
+      [
+        { month: 'May., 2026 (provisional and partial)', deaths: 3100 },
+        { month: 'Feb., 2024', deaths: 2900 },
+        { month: 'Feb., 2025', deaths: 2800 },
+        { month: 'Jan., 2025', deaths: 3100 },
+        { month: 'May, 2018', deaths: 3100 },
+        { month: 'Not Stated', deaths: 5 },
+      ],
+      [],
+    );
+    const instance = await canvas.acquireShared(createMockContext({ tenantId: 'month-dates' }));
+    await instance.registerTable(table.name, table.rows, { schema: table.schema });
+
+    const [described] = await instance.describe({ tableName: table.name });
+    expect(described?.columns.slice(0, 2)).toEqual([
+      { name: 'month', type: 'VARCHAR', engineType: 'VARCHAR', nullable: true },
+      { name: 'month_start', type: 'DATE', engineType: 'DATE', nullable: true },
+    ]);
+
+    const ordered = await instance.query(
+      `SELECT month, month_start, monthname(month_start) AS mname, day(last_day(month_start)) AS days FROM ${table.name} ORDER BY month_start`,
+    );
+    expect(ordered.rows).toEqual([
+      { month: 'May, 2018', month_start: '2018-05-01', mname: 'May', days: '31' },
+      { month: 'Feb., 2024', month_start: '2024-02-01', mname: 'February', days: '29' },
+      { month: 'Jan., 2025', month_start: '2025-01-01', mname: 'January', days: '31' },
+      { month: 'Feb., 2025', month_start: '2025-02-01', mname: 'February', days: '28' },
+      {
+        month: 'May., 2026 (provisional and partial)',
+        month_start: '2026-05-01',
+        mname: 'May',
+        days: '31',
+      },
+      { month: 'Not Stated', month_start: null, mname: null, days: null },
+    ]);
+
+    const perDay = await instance.query(
+      `SELECT monthname(month_start) AS m, sum(deaths) AS deaths, sum(day(last_day(month_start)))::DOUBLE AS days, round(sum(deaths) / sum(day(last_day(month_start))), 1) AS deaths_per_day FROM ${table.name} WHERE month_start IS NOT NULL AND month_start < DATE '2026-01-01' GROUP BY monthname(month_start) ORDER BY m`,
+    );
+    expect(perDay.rows).toEqual([
+      { m: 'February', deaths: 5700, days: 57, deaths_per_day: 100 },
+      { m: 'January', deaths: 3100, days: 31, deaths_per_day: 100 },
+      { m: 'May', deaths: 3100, days: 31, deaths_per_day: 100 },
+    ]);
   });
 });

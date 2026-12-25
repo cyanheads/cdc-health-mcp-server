@@ -1,8 +1,9 @@
 /**
  * @fileoverview A staged WONDER table: its canvas projection (the inline row's columns in
- * order, then a `<measure>_status` column for each measure the rows carry, under a declared
- * schema and a freshly minted `wonder_` name), and its lifetime on the canvas — an hour past
- * the last query that read it, and at most `MAX_STAGED_TABLES` on one canvas.
+ * order — plus a `DATE` column `month_start` immediately after `month` when grouped by month —
+ * then a `<measure>_status` column for each measure the rows carry, under a declared schema and
+ * a freshly minted `wonder_` name), and its lifetime on the canvas — an hour past the last query
+ * that read it, and at most `MAX_STAGED_TABLES` on one canvas.
  * @module services/wonder/staged-table
  */
 
@@ -43,6 +44,53 @@ const DOUBLE_COLUMNS: ReadonlySet<string> = new Set([
   ...WONDER_RATE_MEASURES.flatMap((rate) => [`${rate}_lower`, `${rate}_upper`]),
 ]);
 
+/** Accepted leading month names (3-letter, `sept`, and full English names) → two-digit month. */
+const MONTH_NUMBERS: ReadonlyMap<string, string> = new Map([
+  ['jan', '01'],
+  ['january', '01'],
+  ['feb', '02'],
+  ['february', '02'],
+  ['mar', '03'],
+  ['march', '03'],
+  ['apr', '04'],
+  ['april', '04'],
+  ['may', '05'],
+  ['jun', '06'],
+  ['june', '06'],
+  ['jul', '07'],
+  ['july', '07'],
+  ['aug', '08'],
+  ['august', '08'],
+  ['sep', '09'],
+  ['sept', '09'],
+  ['september', '09'],
+  ['oct', '10'],
+  ['october', '10'],
+  ['nov', '11'],
+  ['november', '11'],
+  ['dec', '12'],
+  ['december', '12'],
+]);
+
+/**
+ * Parse CDC's month label (e.g. `"Jan., 2025"`, `"May, 2018"`, `"May., 2026 (provisional and
+ * partial)"`) to an ISO `YYYY-MM-DD` first-of-month date string, or `null` when unparseable
+ * (such as `"Not Stated"`). Strictly linear in input length.
+ */
+export function parseMonthStart(label: unknown): string | null {
+  if (typeof label !== 'string') return null;
+  const trimmed = label.trimStart();
+  const comma = trimmed.indexOf(',');
+  if (comma === -1) return null;
+  const rawMonth = trimmed.slice(0, comma).trimEnd();
+  const monthKey = (rawMonth.endsWith('.') ? rawMonth.slice(0, -1) : rawMonth).toLowerCase();
+  const month = MONTH_NUMBERS.get(monthKey);
+  if (!month) return null;
+  const rest = trimmed.slice(comma + 1).trimStart();
+  const year = /^(\d{4})(?:\s|$)/.exec(rest)?.[1];
+  return year ? `${year}-${month}-01` : null;
+}
+
 /**
  * The declared type of a staged column. The schema is never sniffed: a leading run of null
  * rates would sniff as the wrong type and the appender would coerce every later value to it.
@@ -50,6 +98,7 @@ const DOUBLE_COLUMNS: ReadonlySet<string> = new Set([
 function columnType(name: string): ColumnType {
   if (DOUBLE_COLUMNS.has(name)) return 'DOUBLE';
   if (name === 'cause_level') return 'INTEGER';
+  if (name === 'month_start') return 'DATE';
   return 'VARCHAR';
 }
 
@@ -65,7 +114,8 @@ export interface StagedTable {
 /**
  * Project a whole parsed table onto its staged form. `cellNotes` index into `rows` (the whole
  * table's numbering, never a page's); each status column holds CDC's token for that cell, or
- * null where the cell carried a number.
+ * null where the cell carried a number. When `month` is present, inserts a `DATE` column
+ * `month_start` immediately after `month` while keeping `month` verbatim.
  *
  * @throws Error when `rows` is empty — the columns are read from the first row, and an empty
  *   table is never staged.
@@ -77,8 +127,13 @@ export function stagedTable(
   const first = rows[0];
   if (!first) throw new Error('stagedTable needs at least one row to read the columns from.');
 
-  const keys = Object.keys(first);
-  const statusOf = WONDER_MEASURES.filter((measure) => keys.includes(measure)).map(
+  const rawKeys = Object.keys(first);
+  const monthIndex = rawKeys.indexOf('month');
+  const keys =
+    monthIndex === -1
+      ? rawKeys
+      : [...rawKeys.slice(0, monthIndex + 1), 'month_start', ...rawKeys.slice(monthIndex + 1)];
+  const statusOf = WONDER_MEASURES.filter((measure) => rawKeys.includes(measure)).map(
     (measure) => [measure, `${measure}_status`] as const,
   );
   const tokens = new Map(cellNotes.map((note) => [`${note.row}:${note.column}`, note.token]));
@@ -86,7 +141,13 @@ export function stagedTable(
   return {
     name: `wonder_${idGenerator.generateRandomString(NAME_LENGTH, NAME_CHARSET)}`,
     rows: rows.map((row, index) => {
-      const staged: WonderRow = { ...row };
+      const staged: WonderRow = {};
+      for (const key of rawKeys) {
+        staged[key] = row[key] ?? null;
+        if (key === 'month') {
+          staged.month_start = parseMonthStart(row.month);
+        }
+      }
       for (const [measure, status] of statusOf) {
         staged[status] = tokens.get(`${index}:${measure}`) ?? null;
       }

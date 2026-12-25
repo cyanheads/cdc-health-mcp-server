@@ -15,120 +15,25 @@ import { markdown } from '@cyanheads/mcp-ts-core/utils';
 import { liveCanvas } from '@/services/canvas-accessor.js';
 import { MAX_STAGED_TABLES } from '@/services/wonder/staged-table.js';
 import { escapeTableCell, markdownCodeSpan } from '@/utils/markdown.js';
-import { callerSqlDiagnostic } from './dataframe-diagnostic.js';
 
 /** Rows returned when the caller names no limit. */
 const DEFAULT_LIMIT = 100;
 /** Most rows one call returns; a larger limit is lowered to this with a notice. */
-const MAX_LIMIT = 1_000;
-/** Ceiling on one reply: the returned rows as JSON, measured in the engine. */
-const MAX_REPLY_BYTES = 1_000_000;
-
-/** Opening words understood as non-SELECT commands when the measured statement is rejected. */
-const NON_SELECT_COMMANDS = new Set([
-  'ABORT',
-  'ALTER',
-  'ANALYZE',
-  'ATTACH',
-  'BEGIN',
-  'CALL',
-  'CHECKPOINT',
-  'COMMENT',
-  'COMMIT',
-  'COPY',
-  'CREATE',
-  'DEALLOCATE',
-  'DELETE',
-  'DETACH',
-  'DROP',
-  'END',
-  'EXECUTE',
-  'EXPLAIN',
-  'EXPORT',
-  'FORCE',
-  'IMPORT',
-  'INSERT',
-  'INSTALL',
-  'LOAD',
-  'MERGE',
-  'PRAGMA',
-  'PREPARE',
-  'RESET',
-  'ROLLBACK',
-  'SET',
-  'START',
-  'TRUNCATE',
-  'UPDATE',
-  'USE',
-  'VACUUM',
-]);
+const MAX_LIMIT = 2_500;
 
 const count = (n: number) => n.toLocaleString('en-US');
 
 /**
- * The caller's SELECT as one statement that measures the rows it yields, so the rows and bytes
- * returned come from the execution that was measured and the reply stays within `limit` rows and
- * {@link MAX_REPLY_BYTES}. The SELECT is cut to `limit + 1` rows; each row is packed whole into
- * one struct, so no column name the SELECT returns can stand in for the wrapper's own, and
- * numbered in the SELECT's order. Over those rows the engine counts them — one past `limit`
- * says rows remain — and sums the JSON size of the first `limit`. Within the ceiling the
- * statement yields those rows unpacked, in order; past it, one row whose columns are null. The
- * statement's output is never more than `limit` rows.
- *
- * Each row ends in two measurements, `reply_rows` and `reply_bytes`, after the SELECT's own
- * columns. Read as a subquery, a column name the SELECT repeats comes back suffixed (`deaths`,
- * `deaths_1`), and a SELECT column already named like a measurement suffixes the measurement
- * instead, so the measurements are the last two columns whatever their names. A statement the
- * gate accepts on its own has balanced parentheses and closes every literal and comment it
- * opens, so it sits inside the wrapper as one subquery; anything else fails the gate here, as
- * invalid SQL. The wrapper text after the SELECT stands on short lines of its own, the last a
- * lone `)`, so a parse error found past the caller's text quotes little of it.
+ * Suffix repeated column names (`name`, `name:1`, `name:2`) to match DuckDB's
+ * `getRowObjectsJson()` row keys on both non-empty and empty results.
  */
-function replyQuery(sql: string, limit: number): string {
-  return `SELECT * FROM (SELECT unnest(CASE WHEN m.reply_bytes <= ${MAX_REPLY_BYTES} THEN m.r END), m.reply_rows, m.reply_bytes FROM (SELECT p.r, p.ord, count(*) OVER ()::DOUBLE AS reply_rows, (sum(strlen(CAST(to_json(p.r) AS VARCHAR))) FILTER (WHERE p.ord <= ${limit}) OVER ())::DOUBLE AS reply_bytes FROM (SELECT struct_pack(*COLUMNS(*)) AS r, row_number() OVER () AS ord FROM (SELECT * FROM (\n${sql}\n)\nLIMIT ${limit + 1})) AS p) AS m\nWHERE m.ord <= ${limit} AND (m.reply_bytes <= ${MAX_REPLY_BYTES} OR m.ord = 1)\nORDER BY m.ord\n)`;
-}
-
-/**
- * The first word of the caller's SQL past leading whitespace, comments, and opening parentheses;
- * undefined when anything else comes first, a comment left open included. Nested block comments
- * are skipped in one forward pass, matching DuckDB's comment boundaries.
- */
-export function leadingWord(sql: string): string | undefined {
-  let at = 0;
-  while (at < sql.length) {
-    const char = sql.charAt(at);
-    if (char === '(' || /\s/.test(char)) {
-      at += 1;
-    } else if (sql.startsWith('--', at)) {
-      const end = sql.indexOf('\n', at + 2);
-      if (end === -1) return;
-      at = end + 1;
-    } else if (sql.startsWith('/*', at)) {
-      at += 2;
-      let depth = 1;
-      while (depth > 0 && at < sql.length) {
-        if (sql.startsWith('/*', at)) {
-          depth += 1;
-          at += 2;
-        } else if (sql.startsWith('*/', at)) {
-          depth -= 1;
-          at += 2;
-        } else {
-          at += 1;
-        }
-      }
-      if (depth > 0) return;
-    } else {
-      break;
-    }
-  }
-  return /^[A-Za-z_][A-Za-z0-9_]*/.exec(sql.slice(at))?.[0];
-}
-
-/** The caller's SQL without one trailing semicolon, which cannot sit inside a subquery. */
-function statementBody(sql: string): string {
-  const trimmed = sql.trimEnd();
-  return trimmed.endsWith(';') ? trimmed.slice(0, -1) : trimmed;
+function deduplicateColumns(columns: readonly string[]): string[] {
+  const seen = new Map<string, number>();
+  return columns.map((name) => {
+    const n = seen.get(name) ?? 0;
+    seen.set(name, n + 1);
+    return n === 0 ? name : `${name}:${n}`;
+  });
 }
 
 /**
@@ -149,7 +54,7 @@ function fitsTableCell(value: unknown): boolean {
 
 export const dataframeQuery = tool('cdc_dataframe_query', {
   title: 'Query Staged WONDER Tables',
-  description: `Rank, compare, aggregate, or join staged WONDER tables with one read-only DuckDB SELECT. Use the stagedTable from cdc_query_wonder or a name from cdc_dataframe_describe. Tables keep CDC row order: SELECT * FROM <name> LIMIT <n> OFFSET <m> continues an inline page without another WONDER request. Each <measure>_status holds CDC's token (Suppressed, Unreliable, Not Applicable) or null for a numeric value. Null sorts last in either direction. Dimensions are text, so compare years to '2024'. BIGINT results such as count(*) are strings. Cast to DOUBLE for a number. DuckDB measures rows against a ${count(MAX_REPLY_BYTES)}-byte JSON ceiling. On result_too_large, project fewer columns, aggregate, or lower limit. File, network, and settings reads are refused. Tables expire an hour after their last read, or earlier, earliest-expiring first, at ${MAX_STAGED_TABLES} tables.`,
+  description: `Rank, compare, aggregate, or join staged WONDER tables with one read-only DuckDB SELECT. Use the stagedTable from cdc_query_wonder or a name from cdc_dataframe_describe. Tables keep CDC row order: SELECT * FROM <name> LIMIT <n> OFFSET <m> continues an inline page without another WONDER request. Each <measure>_status holds CDC's token (Suppressed, Unreliable, Not Applicable) or null for a numeric value. Null sorts last in either direction. Dimensions are text; provisional year and month labels carry a suffix for whichever years remain provisional (e.g. '2026 (provisional and partial)'), so match them with year LIKE '2026%' or month LIKE '%, 2026%'. Tables grouped by month also stage a DATE column month_start (first of each month, NULL when unparseable such as 'Not Stated') for chronological sorting, date comparisons, and calendar math. BIGINT results such as count(*) are strings; cast to DOUBLE for a number. File, network, and settings reads are refused. Tables expire an hour after their last read, or earlier, earliest-expiring first, at ${MAX_STAGED_TABLES} tables.`,
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -163,9 +68,9 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
     {
       reason: 'invalid_sql',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The SQL is not one read-only SELECT: another statement, several statements, or a SELECT that does not parse or names something that does not exist.',
-      recovery:
-        'Send one read-only SELECT over the staged tables; statements other than a SELECT are refused.',
+      thrownBy: 'service',
+      when: 'The SELECT did not parse or bind — a syntax error, unknown column, or unknown function.',
+      recovery: 'Fix the syntax or identifier the diagnostic points to and retry the SELECT.',
     },
     {
       reason: 'reserved_column_name',
@@ -175,10 +80,11 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
         'Rename the column with AS to any other name, such as AS proto, and retry the SELECT.',
     },
     {
-      reason: 'result_too_large',
+      reason: SQL_GATE_REASONS.multiStatement,
       code: JsonRpcErrorCode.ValidationError,
-      when: `The rows the SELECT returns at its limit total more than ${count(MAX_REPLY_BYTES)} bytes as JSON.`,
-      recovery: `Select fewer or narrower columns, aggregate, or lower limit so the rows returned stay under ${count(MAX_REPLY_BYTES)} bytes, then retry.`,
+      thrownBy: 'service',
+      when: 'The SQL contains more than one statement.',
+      recovery: 'Send one read-only SELECT statement per call over the staged tables.',
     },
     {
       reason: SQL_GATE_REASONS.deniedFunction,
@@ -191,9 +97,9 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
       reason: SQL_GATE_REASONS.nonSelectStatement,
       code: JsonRpcErrorCode.ValidationError,
       thrownBy: 'service',
-      when: 'DuckDB cannot run the statement as one read-only SELECT, such as a PIVOT that lists no IN values.',
+      when: 'The statement is not one read-only SELECT — DDL, DML, utility statements, or a PIVOT that lists no IN values.',
       recovery:
-        'List the pivoted values as ON column IN (value, ...), or rewrite the statement as one plain SELECT.',
+        'Send one read-only SELECT over the staged tables; for PIVOT, list the values as ON column IN (value, ...).',
     },
     {
       reason: SQL_GATE_REASONS.planOperatorNotAllowed,
@@ -242,12 +148,12 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
     columns: z
       .array(z.string())
       .describe(
-        'Result column names, in SELECT order. A name the SELECT repeats comes back suffixed (deaths, deaths_1), so each keys its own value in rows.',
+        'Result column names, in SELECT order. A name the SELECT repeats comes back suffixed (deaths, deaths:1), so each keys its own value in rows.',
       ),
     rows: z
       .array(z.record(z.string(), z.unknown()))
       .describe(
-        'Result rows, keyed by column name, in the order the SELECT produced them. DOUBLE and INTEGER values are numbers, except that a DOUBLE NaN, Infinity, or -Infinity comes back as that string; BIGINT, DECIMAL, and text values are strings; null where the value is null.',
+        'Result rows, keyed by column name, in the order the SELECT produced them. DOUBLE and INTEGER values are numbers, except that a DOUBLE NaN, Infinity, or -Infinity comes back as that string; DATE (YYYY-MM-DD), BIGINT, DECIMAL, and text values are strings; null where the value is null.',
       ),
     rowCount: z.number().describe('Rows returned in this response.'),
   }),
@@ -282,33 +188,16 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
     }
 
     const limit = Math.min(input.limit, MAX_LIMIT);
-    const sql = statementBody(input.sql);
-    const statement = replyQuery(sql, limit);
 
     let result: QueryResult;
     try {
-      result = await instance.query(statement, {
+      result = await instance.query(input.sql, {
         rowLimit: limit,
         signal: ctx.signal,
       });
     } catch (err) {
-      if (!(err instanceof McpError)) throw err;
-      const reason = err.data?.reason;
-      const tableName = typeof err.data?.tableName === 'string' ? err.data.tableName : undefined;
-      if (reason === 'missing_table' || reason === SQL_GATE_REASONS.invalidSql) {
-        /** In the wrapper, a command can look like a missing table or a malformed SELECT. */
-        const opening = leadingWord(sql);
-        const command = opening?.toUpperCase();
-        if (command && (command === tableName?.toUpperCase() || NON_SELECT_COMMANDS.has(command))) {
-          throw ctx.fail(
-            'invalid_sql',
-            `The SQL opens with ${opening}, a statement other than a SELECT; only one read-only SELECT runs over the staged tables.`,
-            undefined,
-            { cause: err },
-          );
-        }
-      }
-      if (reason === 'missing_table') {
+      if (err instanceof McpError && err.data?.reason === 'missing_table') {
+        const tableName = typeof err.data?.tableName === 'string' ? err.data.tableName : undefined;
         /** The canvas hint would outrank the declared recovery naming this server's tools. */
         throw ctx.fail(
           'missing_table',
@@ -317,28 +206,10 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
           { cause: err },
         );
       }
-      if (
-        reason === SQL_GATE_REASONS.invalidSql ||
-        reason === DUCKDB_ERROR_REASONS.sqlExecutionError
-      ) {
-        throw callerSqlDiagnostic(err, sql, statement);
-      }
       throw err;
     }
 
-    const columns = result.columns.slice(0, -2);
-    const [rowsKey, bytesKey] = result.columns.slice(-2) as [string, string];
-    // Every row carries both measurements as numbers; an empty result yields no row at all.
-    const [first] = result.rows;
-    const replyBytes = first === undefined ? 0 : Number(first[bytesKey]);
-    const truncated = first !== undefined && Number(first[rowsKey]) > limit;
-    if (replyBytes > MAX_REPLY_BYTES) {
-      throw ctx.fail(
-        'result_too_large',
-        `The rows this SELECT returns at limit ${limit} measure ${count(replyBytes)} bytes as JSON, past the ${count(MAX_REPLY_BYTES)}-byte ceiling on one reply.`,
-        { replyBytes, maxReplyBytes: MAX_REPLY_BYTES },
-      );
-    }
+    const columns = deduplicateColumns(result.columns);
     /**
      * The engine builds each row by assigning its keys to a plain object, which drops a
      * `__proto__` key, and the reply's row schema drops one too, so such a column would be
@@ -350,11 +221,8 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
         'The SELECT returns a column named __proto__, which a reply row cannot hold as a key.',
       );
     }
-    const rows = result.rows.map((row) =>
-      Object.fromEntries(
-        Object.entries(row).filter(([key]) => key !== rowsKey && key !== bytesKey),
-      ),
-    );
+    const rows = result.rows;
+    const truncated = result.truncated === true;
 
     const lowered = input.limit > MAX_LIMIT;
     const loweredNotice = lowered
@@ -377,7 +245,7 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
       ctx.enrich.notice(loweredNotice);
     }
 
-    ctx.log.info('Staged tables queried', { rowCount: rows.length, replyBytes, truncated });
+    ctx.log.info('Staged tables queried', { rowCount: rows.length, truncated });
     return { columns, rows, rowCount: rows.length };
   },
 

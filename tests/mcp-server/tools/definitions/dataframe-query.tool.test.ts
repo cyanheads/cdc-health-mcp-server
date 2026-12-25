@@ -1,22 +1,19 @@
 /**
  * @fileoverview cdc_dataframe_query over a real DuckDB canvas, with tables staged through
  * cdc_query_wonder from WONDER responses served by a faked `fetch`: the row limit and its
- * notices, the 1,000,000-byte reply ceiling, tables that are not staged, the SQL gate, and the
- * table, JSON, and empty renderings of `format()`.
+ * notices, direct execution without a byte ceiling, tables that are not staged, the SQL gate,
+ * and the table, JSON, and empty renderings of `format()`.
  * @module tests/mcp-server/tools/definitions/dataframe-query.tool
  */
 
 import { readFileSync } from 'node:fs';
 import type { Context } from '@cyanheads/mcp-ts-core';
-import type { DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
+import { CanvasInstance, type DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { DuckDBConnection, DuckDBResultReader } from '@duckdb/node-api';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  dataframeQuery,
-  leadingWord,
-} from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
+import { dataframeQuery } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
 import type { WonderGroupBy, WonderRow } from '@/services/wonder/types.js';
 import { getWonderService, initWonderService } from '@/services/wonder/wonder-service.js';
 import { contentText } from '../../../helpers/contract-text.js';
@@ -45,14 +42,10 @@ const STATUS_COLUMNS = [
 
 const MISSING_TABLE_HINT =
   'Call cdc_dataframe_describe to list the tables staged now, or call cdc_query_wonder again at offset 0 to stage the table afresh and query the name it returns.';
-const TOO_LARGE_HINT =
-  'Select fewer or narrower columns, aggregate, or lower limit so the rows returned stay under 1,000,000 bytes, then retry.';
-const NOT_A_SELECT_HINT =
-  'Send one read-only SELECT over the staged tables; statements other than a SELECT are refused.';
 const RESERVED_COLUMN_HINT =
   'Rename the column with AS to any other name, such as AS proto, and retry the SELECT.';
 const PAGE_ON = 'Aggregate or filter in the SQL, or add LIMIT and OFFSET to page through the rest.';
-const LOWERED = 'limit=5000 was lowered to 1000, the most rows one call returns.';
+const LOWERED = 'limit=5000 was lowered to 2500, the most rows one call returns.';
 
 type Row = Record<string, unknown>;
 type Structured = Row & { columns: string[]; rows: Row[]; rowCount: number; notice?: string };
@@ -144,21 +137,28 @@ describe('cdc_dataframe_query', () => {
       expect(sc.notice).toBeUndefined();
     });
 
-    it('lowers a limit above 1,000 to 1,000 and says so beside the rows that remain', async () => {
+    it('lowers a limit above 2,500 to 2,500 and says so beside the rows that remain', async () => {
       const name = await stageWonderTable(numberedWonderTable(5000), ['year']);
 
       const result = await query(`SELECT deaths FROM ${name}`, 5000);
       const sc = structured(result);
 
-      expect(sc.rows.map((row) => row.deaths)).toEqual(Array.from({ length: 1000 }, (_, i) => i));
+      expect(sc.rows.map((row) => row.deaths)).toEqual(Array.from({ length: 2500 }, (_, i) => i));
       expect(sc.truncated).toBe(true);
-      expect(sc.shown).toBe(1000);
-      expect(sc.cap).toBe(1000);
-      expect(sc.notice).toBe(`Showing the first 1,000 rows; more remain. ${LOWERED} ${PAGE_ON}`);
+      expect(sc.shown).toBe(2500);
+      expect(sc.cap).toBe(2500);
+      expect(sc.notice).toBe(`Showing the first 2,500 rows; more remain. ${LOWERED} ${PAGE_ON}`);
       expect(readBack(renderMarkdown(contentText(result)))).toContain(LOWERED);
+
+      const justOver = structured(await query(`SELECT deaths FROM ${name}`, 2501));
+      expect(justOver.rowCount).toBe(2500);
+      expect(justOver.cap).toBe(2500);
+      expect(justOver.notice).toBe(
+        `Showing the first 2,500 rows; more remain. limit=2501 was lowered to 2500, the most rows one call returns. ${PAGE_ON}`,
+      );
     });
 
-    it('lowers a limit above 1,000 with a notice when every row fits', async () => {
+    it('lowers a limit above 2,500 with a notice when every row fits', async () => {
       const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
 
       const result = await query(`SELECT * FROM ${name}`, 5000);
@@ -170,19 +170,23 @@ describe('cdc_dataframe_query', () => {
       expect(readBack(renderMarkdown(contentText(result)))).toContain(LOWERED);
     });
 
-    it('returns SELECT * at limit 1,000 from a table whose rows fit the reply ceiling', async () => {
-      const name = await stageWonderTable(numberedWonderTable(5000), ['year']);
+    it('returns SELECT * at limit 2,500 unclamped even past 1,000,000 bytes of JSON', async () => {
+      const name = await stageWonderTable(numberedWonderTable(3000), ['year']);
 
-      const sc = structured(await query(`SELECT * FROM ${name}`, 1000));
+      // Add a wide text column so 2,500 rows exceed 1 MB of serialized JSON.
+      const result = await query(`SELECT *, repeat('x', 350) AS pad FROM ${name}`, 2500);
+      const sc = structured(result);
 
-      expect(sc.rowCount).toBe(1000);
-      expect(sc.rows.map((row) => row.deaths)).toEqual(Array.from({ length: 1000 }, (_, i) => i));
+      expect(result.isError).toBeFalsy();
+      expect(sc.rowCount).toBe(2500);
+      expect(Buffer.byteLength(JSON.stringify(sc.rows), 'utf8')).toBeGreaterThan(1_000_000);
+      expect(sc.rows.map((row) => row.deaths)).toEqual(Array.from({ length: 2500 }, (_, i) => i));
       expect(sc.truncated).toBe(true);
-      expect(sc.cap).toBe(1000);
-      expect(sc.notice).toBe(`Showing the first 1,000 rows; more remain. ${PAGE_ON}`);
+      expect(sc.cap).toBe(2500);
+      expect(sc.notice).toBe(`Showing the first 2,500 rows; more remain. ${PAGE_ON}`);
     });
 
-    it('keeps the columns, values, and order of a SELECT naming columns like the reply measurements', async () => {
+    it('keeps the columns, values, and order of a SELECT naming columns like ord, reply_rows, and reply_bytes', async () => {
       const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
 
       const sc = structured(
@@ -207,8 +211,9 @@ describe('cdc_dataframe_query', () => {
       expect(sc.notice).toBeUndefined();
     });
 
-    it('yields no more than limit rows from the statement', async () => {
+    it('streams lazily via rowLimit without materializing the whole table', async () => {
       const name = await stageWonderTable(numberedWonderTable(5000), ['year']);
+      const querySpy = vi.spyOn(CanvasInstance.prototype, 'query');
       const read: number[] = [];
       const getRowObjectsJson = DuckDBResultReader.prototype.getRowObjectsJson;
       vi.spyOn(DuckDBResultReader.prototype, 'getRowObjectsJson').mockImplementation(function (
@@ -219,140 +224,51 @@ describe('cdc_dataframe_query', () => {
         return rows;
       });
 
-      const sc = structured(await query(`SELECT deaths FROM ${name}`, 10));
+      const sql = `SELECT deaths FROM ${name}`;
+      const sc = structured(await query(sql, 10));
 
       expect(sc.rows.map((row) => row.deaths)).toEqual(Array.from({ length: 10 }, (_, i) => i));
       expect(sc.truncated).toBe(true);
-      // The statement's output is the rows the reply carries.
+      expect(querySpy).toHaveBeenCalledWith(sql, expect.objectContaining({ rowLimit: 10 }));
+      // DuckdbProvider.query() streams lazily in 2,048-row vector chunks instead of reading all 5,000 rows.
       expect(read.length).toBeGreaterThan(0);
-      expect(Math.max(...read)).toBeLessThanOrEqual(10);
+      expect(Math.max(...read)).toBeLessThan(5000);
     });
   });
 
-  describe('reply ceiling', () => {
-    /** The staged rows plus a pad column of `width` characters each. */
-    const padded = (name: string, width: number) =>
-      `SELECT *, repeat('x', ${width}) AS pad FROM ${name}`;
-
-    it('fails result_too_large past 1,000,000 bytes, naming the measured bytes and the ceiling', async () => {
+  describe('direct execution', () => {
+    it('returns replies past 1,000,000 bytes with no byte ceiling', async () => {
       const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
 
-      const result = await query(padded(name, 11_000));
-      const error = failure(result);
-      const replyBytes = error.data.replyBytes as number;
-
-      expect(result.isError).toBe(true);
-      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
-      expect(error.data.reason).toBe('result_too_large');
-      expect(error.data.maxReplyBytes).toBe(1_000_000);
-      // The JSON size of the first 100 rows, the default limit, measured by a SELECT of its own.
-      const [measured] = structured(
-        await query(
-          `SELECT sum(strlen(CAST(to_json(t) AS VARCHAR)))::DOUBLE AS n FROM (${padded(name, 11_000)} LIMIT 100) AS t`,
-        ),
-      ).rows;
-      expect(replyBytes).toBe(measured?.n);
-      expect(error.message).toBe(
-        `The rows this SELECT returns at limit 100 measure ${replyBytes.toLocaleString('en-US')} bytes as JSON, past the 1,000,000-byte ceiling on one reply.`,
-      );
-      expect(error.data.recovery).toEqual({ hint: TOO_LARGE_HINT });
-      const text = contentText(result);
-      expect(text).toContain('past the 1,000,000-byte ceiling on one reply.');
-      expect(text).toContain(`Recovery: ${TOO_LARGE_HINT}`);
-    });
-
-    it('returns a reply of exactly 1,000,000 bytes and fails one byte past it', async () => {
-      const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
-      // One row {"pad":"…"}: 10 bytes of JSON around the pad.
-      const single = (padLength: number) =>
-        query(`SELECT repeat('x', ${padLength}) AS pad FROM ${name} LIMIT 1`);
-
-      const atCeiling = structured(await single(999_990));
-      expect(atCeiling.rows).toEqual([{ pad: 'x'.repeat(999_990) }]);
-
-      const past = failure(await single(999_991));
-      expect(past.data.reason).toBe('result_too_large');
-      expect(past.data.replyBytes).toBe(1_000_001);
-    });
-
-    it('returns both rows of a two-row reply of exactly 1,000,000 bytes and fails two bytes past it', async () => {
-      const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
-      // Two rows {"pad":"…"}: 10 bytes of JSON around each pad.
-      const pair = (padLength: number) =>
-        query(`SELECT repeat('x', ${padLength}) AS pad FROM ${name} LIMIT 2`);
-
-      const atCeiling = structured(await pair(499_990));
-      expect(atCeiling.rows).toEqual([{ pad: 'x'.repeat(499_990) }, { pad: 'x'.repeat(499_990) }]);
-      expect(atCeiling.truncated).toBeUndefined();
-
-      const past = failure(await pair(499_991));
-      expect(past.data.reason).toBe('result_too_large');
-      expect(past.data.replyBytes).toBe(1_000_002);
-    });
-
-    it('leaves the row past limit out of the bytes it measures', async () => {
-      const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
-
-      // Each row alone is the whole 1,000,000-byte ceiling; limit 1 returns the first.
-      const result = await query(`SELECT repeat('x', 999990) AS pad FROM ${name} LIMIT 2`, 1);
+      const result = await query(`SELECT repeat('x', 11000) AS pad FROM ${name}`);
       const sc = structured(result);
 
       expect(result.isError).toBeFalsy();
-      expect(sc.rows).toEqual([{ pad: 'x'.repeat(999_990) }]);
+      expect(sc.rowCount).toBe(100);
       expect(sc.truncated).toBe(true);
-      expect(sc.cap).toBe(1);
+      expect(Buffer.byteLength(JSON.stringify(sc.rows), 'utf8')).toBeGreaterThan(1_000_000);
+      expect(sc.rows.every((row) => row.pad === 'x'.repeat(11_000))).toBe(true);
     });
 
-    it('yields no row values for a SELECT past the ceiling', async () => {
-      const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
-      const read: Row[] = [];
-      const getRowObjectsJson = DuckDBResultReader.prototype.getRowObjectsJson;
-      vi.spyOn(DuckDBResultReader.prototype, 'getRowObjectsJson').mockImplementation(function (
-        this: DuckDBResultReader,
-      ) {
-        const rows = getRowObjectsJson.call(this);
-        read.push(...rows);
-        return rows;
-      });
-
-      const result = await query(padded(name, 11_000));
-
-      expect(failure(result).data.reason).toBe('result_too_large');
-      expect(read.some((row) => 'pad' in row)).toBe(true);
-      expect(read.filter((row) => 'pad' in row).every((row) => row.pad === null)).toBe(true);
-    });
-
-    it('returns rows and bytes only from the execution it measured, running the SELECT once', async () => {
+    it('runs the caller SELECT directly once without wrapping', async () => {
       const name = await stageWonderTable(numberedWonderTable(5000), ['year']);
       // The gate parses and explains a statement without running it; a statement runs through these.
       const started = [
         vi.spyOn(DuckDBConnection.prototype, 'start'),
         vi.spyOn(DuckDBConnection.prototype, 'startStream'),
       ];
-      const marker = 'measured_once';
+      const marker = 'executed_once';
+      const sql = `SELECT deaths AS ${marker} FROM ${name}`;
 
-      const sc = structured(await query(`SELECT deaths AS ${marker} FROM ${name}`, 10));
+      const sc = structured(await query(sql, 10));
 
       expect(sc.columns).toEqual([marker]);
       expect(sc.rows.map((row) => row[marker])).toEqual(Array.from({ length: 10 }, (_, i) => i));
       expect(sc.truncated).toBe(true);
       const runs = started
-        .flatMap((spy) => spy.mock.calls.map(([sql]) => sql))
-        .filter((sql) => sql.includes(marker));
-      expect(runs).toHaveLength(1);
-      expect(runs[0]?.split(marker)).toHaveLength(2);
-    });
-
-    it('measures the rows at its limit, not every row the SELECT yields', async () => {
-      const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
-
-      const result = await query(padded(name, 11_000), 50);
-      const sc = structured(result);
-
-      expect(result.isError).toBeFalsy();
-      expect(sc.rowCount).toBe(50);
-      expect(sc.truncated).toBe(true);
-      expect(sc.rows.every((row) => row.pad === 'x'.repeat(11_000))).toBe(true);
+        .flatMap((spy) => spy.mock.calls.map(([executedSql]) => executedSql))
+        .filter((executedSql) => executedSql.includes(marker));
+      expect(runs).toEqual([sql]);
     });
   });
 
@@ -410,8 +326,8 @@ describe('cdc_dataframe_query', () => {
     });
 
     it.each([
-      ['a DROP', (name: string) => `DROP TABLE ${name}`, 'invalid_sql'],
-      ['two statements', () => 'SELECT 1; SELECT 2', 'invalid_sql'],
+      ['a DROP', (name: string) => `DROP TABLE ${name}`, 'non_select_statement'],
+      ['two statements', () => 'SELECT 1; SELECT 2', 'multi_statement'],
       ['a file read', () => "SELECT * FROM read_csv('/etc/hosts')", 'denied_function'],
       [
         'a PIVOT with no IN list',
@@ -433,20 +349,20 @@ describe('cdc_dataframe_query', () => {
     });
 
     it.each([
-      ['TRUNCATE', (name: string) => `TRUNCATE ${name}`, 'TRUNCATE'],
-      ['CHECKPOINT', () => 'CHECKPOINT', 'CHECKPOINT'],
-      ['VACUUM behind a comment', () => '-- tidy up\nvacuum', 'vacuum'],
-      ['VACUUM behind nested comments', () => '/* outer /* inner */ note */ VACUUM', 'VACUUM'],
-      ['USE', () => '(USE memory)', 'USE'],
-      ['DELETE', (name: string) => `DELETE FROM ${name}`, 'DELETE'],
-      ['UPDATE', (name: string) => `UPDATE ${name} SET deaths = 1`, 'UPDATE'],
-      ['BEGIN', () => 'BEGIN TRANSACTION', 'BEGIN'],
-      ['COMMIT', () => 'COMMIT', 'COMMIT'],
-      ['EXPLAIN', () => 'EXPLAIN SELECT 1', 'EXPLAIN'],
-      ['PREPARE', () => 'PREPARE p AS SELECT 1', 'PREPARE'],
+      ['TRUNCATE', (name: string) => `TRUNCATE ${name}`],
+      ['CHECKPOINT', () => 'CHECKPOINT'],
+      ['VACUUM behind a comment', () => '-- tidy up\nvacuum'],
+      ['VACUUM behind nested comments', () => '/* outer /* inner */ note */ VACUUM'],
+      ['USE', () => '(USE memory)'],
+      ['DELETE', (name: string) => `DELETE FROM ${name}`],
+      ['UPDATE', (name: string) => `UPDATE ${name} SET deaths = 1`],
+      ['BEGIN', () => 'BEGIN TRANSACTION'],
+      ['COMMIT', () => 'COMMIT'],
+      ['EXPLAIN', () => 'EXPLAIN SELECT 1'],
+      ['PREPARE', () => 'PREPARE p AS SELECT 1'],
     ])(
-      'refuses a %s statement as invalid_sql rather than as a table to stage',
-      async (_label, sql, keyword) => {
+      'refuses a %s statement natively as non_select_statement rather than as a table to stage',
+      async (_label, sql) => {
         const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
 
         const result = await query(sql(name));
@@ -454,12 +370,8 @@ describe('cdc_dataframe_query', () => {
 
         expect(result.isError).toBe(true);
         expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
-        expect(error.data.reason).toBe('invalid_sql');
-        expect(error.message).toBe(
-          `The SQL opens with ${keyword}, a statement other than a SELECT; only one read-only SELECT runs over the staged tables.`,
-        );
-        expect(error.data.recovery).toEqual({ hint: NOT_A_SELECT_HINT });
-        expect(contentText(result)).toContain('a statement other than a SELECT');
+        expect(error.data.reason).toBe('non_select_statement');
+        expect(error.data.recovery).toEqual({ hint: expect.any(String) });
         const count = structured(await query(`SELECT count(*)::DOUBLE AS n FROM ${name}`));
         expect(count.rows).toEqual([{ n: TABLE_ROWS }]);
       },
@@ -512,6 +424,8 @@ describe('cdc_dataframe_query', () => {
     });
 
     it.each([
+      'invalid_sql',
+      'multi_statement',
       'denied_function',
       'non_select_statement',
       'plan_operator_not_allowed',
@@ -526,17 +440,21 @@ describe('cdc_dataframe_query', () => {
           recovery: expect.any(String),
         }),
       );
+      expect(dataframeQuery.errors?.map((entry) => entry.reason)).not.toContain('result_too_large');
     });
 
     it.each([
-      ['a number', '1'],
-      ['a struct', "{'a': 1, 'b': 'two'}"],
+      ['a number', '1', 'LIMIT 1'],
+      ['a struct', "{'a': 1, 'b': 'two'}", 'LIMIT 1'],
+      ['an empty result', '1', 'LIMIT 0'],
     ])(
       'refuses a column named __proto__ holding %s, which no reply row can hold',
-      async (_label, value) => {
+      async (_label, value, limitClause) => {
         const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
 
-        const result = await query(`SELECT ${value} AS "__proto__", deaths FROM ${name} LIMIT 1`);
+        const result = await query(
+          `SELECT ${value} AS "__proto__", deaths FROM ${name} ${limitClause}`,
+        );
         const error = failure(result);
 
         expect(result.isError).toBe(true);
@@ -623,18 +541,35 @@ describe('cdc_dataframe_query', () => {
       expect(renderedCells(html).map(readBack)).toEqual(expected);
     });
 
-    it('keys every row by the columns it lists when the SELECT repeats a column name', async () => {
+    it('keys every row by deduplicated column names (name:1, name:2) on both non-empty and empty results', async () => {
       const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
 
-      const result = await query(`SELECT deaths, deaths * 2 AS deaths FROM ${name} LIMIT 2`);
+      const result = await query(
+        `SELECT deaths, deaths * 2 AS deaths, deaths * 3 AS deaths FROM ${name} LIMIT 2`,
+      );
       const sc = structured(result);
 
-      expect(new Set(sc.columns).size).toBe(sc.columns.length);
-      for (const row of sc.rows) expect(Object.keys(row)).toEqual(sc.columns);
-      const [first, second] = sc.columns as [string, string];
-      for (const row of sc.rows) expect(row[second]).toBe((row[first] as number) * 2);
+      expect(sc.columns).toEqual(['deaths', 'deaths:1', 'deaths:2']);
+      for (const row of sc.rows) {
+        expect(Object.keys(row)).toEqual(sc.columns);
+        expect(row['deaths:1']).toBe((row.deaths as number) * 2);
+        expect(row['deaths:2']).toBe((row.deaths as number) * 3);
+      }
       const expected = sc.rows.flatMap((row) => sc.columns.map((column) => String(row[column])));
       expect(renderedCells(renderMarkdown(contentText(result))).map(readBack)).toEqual(expected);
+
+      const empty = await query(
+        `SELECT deaths, deaths * 2 AS deaths, deaths * 3 AS deaths FROM ${name} LIMIT 0`,
+      );
+      const emptySc = structured(empty);
+      expect(emptySc).toMatchObject({
+        columns: ['deaths', 'deaths:1', 'deaths:2'],
+        rows: [],
+        rowCount: 0,
+      });
+      expect(readBack(renderMarkdown(contentText(empty)))).toContain(
+        'Columns: deaths, deaths:1, deaths:2',
+      );
     });
 
     it('returns a DOUBLE NaN or infinity as that string on both surfaces', async () => {
@@ -756,59 +691,5 @@ describe('cdc_dataframe_query', () => {
         0,
       );
     });
-  });
-});
-
-describe('leadingWord', () => {
-  it.each([
-    ['a statement keyword', 'TRUNCATE wonder_x', 'TRUNCATE'],
-    ['a bare keyword', 'CHECKPOINT', 'CHECKPOINT'],
-    ['a word behind a line comment', '-- tidy up\nvacuum', 'vacuum'],
-    ['a word inside an opening parenthesis', '(USE memory)', 'USE'],
-    ['a SELECT', 'SELECT * FROM wonder_gone', 'SELECT'],
-    ['a word behind a block comment and parentheses', '/* note */ ( (\tcheckpoint', 'checkpoint'],
-    ['a word behind comments of both kinds', '/* a */ -- b\r\n/**/\n_x9 y', '_x9'],
-    ['a word right after an empty block comment', '/**/USE', 'USE'],
-    ['a word after three nested comments', '/* a /* b /* c */ d */ e */ USE', 'USE'],
-    ['a word after a comment containing quotes and dashes', "/* '--' */ VACUUM", 'VACUUM'],
-  ])('reads the opening word of %s', (_label, sql, word) => {
-    expect(leadingWord(sql)).toBe(word);
-  });
-
-  it.each([
-    ['an empty string', ''],
-    ['whitespace and parentheses alone', ' ( \n( '],
-    ['a quoted name first', '"wonder_x"'],
-    ['a quoted name behind a line comment', '-- wonder_x\n"wonder_x"'],
-    ['a number first', '1 + 1'],
-    ['a line comment left open', '-- vacuum'],
-    ['a block comment left open', '/* vacuum'],
-    ['an outer block comment left open after a nested comment', '/* outer /* inner */ VACUUM'],
-    ['a block comment whose */ shares the opener’s *', '/*/ vacuum'],
-  ])('reads no opening word from %s', (_label, sql) => {
-    expect(leadingWord(sql)).toBeUndefined();
-  });
-
-  /**
-   * Timing: the SQL is the caller's, so its length is bounded only by the request body. Each
-   * input doubles from 5,000 characters to 320,000, and at every size the least of several
-   * measurements stays under four times the growth against the 5,000-character base re-timed
-   * beside it — under 256× at the full 64× span.
-   */
-  describe('timing', () => {
-    it.each<[(n: number) => string]>([
-      [(n) => `-- ${fill('§1 x', n)}\ny`],
-      [(n) => fill('  \r\n', n)],
-      [(n) => fill('--\r\n', n)],
-      [(n) => fill('--', n)],
-      [(n) => `/*${fill('*//*', n)}`],
-      [(n) => fill('/**/(', n)],
-      [(n) => `${'/*'.repeat(n / 4)}${'*/'.repeat(n / 4)}VACUUM`],
-      [(n) => `${fill('/**/', n)}/*`],
-    ])(
-      'stays linear on input %#',
-      (build) => expectLinearDoublings(build, 320_000, leadingWord, 50),
-      0,
-    );
   });
 });
