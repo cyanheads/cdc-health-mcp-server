@@ -1,6 +1,6 @@
 # cdc-health-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 10:10:50
+Generated on: 2026-12-30 06:53:09
 
 ```text
 cdc-health-mcp-server/
@@ -145,7 +145,6 @@ cdc-health-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   └── tree.ts
@@ -175,10 +174,12 @@ cdc-health-mcp-server/
 │   │       │   ├── get-dataset-schema.tool.ts
 │   │       │   ├── list-catalog-vocabulary.tool.ts
 │   │       │   ├── query-dataset.tool.ts
-│   │       │   └── query-wonder.tool.ts
+│   │       │   ├── query-wonder.tool.ts
+│   │       │   └── soql-guidance.ts
 │   │       └── server-tools.ts
 │   ├── services/
 │   │   ├── socrata/
+│   │   │   ├── row-count.ts
 │   │   │   ├── socrata-service.ts
 │   │   │   └── types.ts
 │   │   ├── wonder/
@@ -266,6 +267,7 @@ cdc-health-mcp-server/
 │   │       │   ├── get-dataset-schema.tool.test.ts
 │   │       │   ├── list-catalog-vocabulary.tool.test.ts
 │   │       │   ├── query-dataset-edge.tool.test.ts
+│   │       │   ├── query-dataset-notices.tool.test.ts
 │   │       │   ├── query-dataset-response.tool.test.ts
 │   │       │   ├── query-dataset.tool.test.ts
 │   │       │   ├── query-wonder.input-seam.test.ts
@@ -274,6 +276,7 @@ cdc-health-mcp-server/
 │   │       │   ├── query-wonder.staging-cap.test.ts
 │   │       │   ├── query-wonder.staging.test.ts
 │   │       │   ├── query-wonder.tool.test.ts
+│   │       │   ├── schema-values.tool.test.ts
 │   │       │   └── tools-list-prose.test.ts
 │   │       └── server-tools.test.ts
 │   ├── prompts/
@@ -285,6 +288,7 @@ cdc-health-mcp-server/
 │   ├── services/
 │   │   ├── socrata/
 │   │   │   ├── column-names.test.ts
+│   │   │   ├── row-count.test.ts
 │   │   │   ├── socrata-contract-parity.test.ts
 │   │   │   ├── socrata-domain-semantics.test.ts
 │   │   │   ├── socrata-error-body-wire.test.ts

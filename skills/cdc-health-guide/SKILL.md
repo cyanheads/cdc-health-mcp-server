@@ -4,7 +4,7 @@ description: Gates for comparing, ranking, and trending cdc_* results — which 
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -33,7 +33,9 @@ CDC public health data, keyless. cdc_query_wonder pins every request to the whol
 
 **Enumerate a Socrata table's categories before reading a value.** Use each column's publisher label (`name`) from `cdc_get_dataset_schema` to interpret the measure, and its `fieldName` in SoQL. Many CDC tables are long: each row is one location, period, question, and stratum, with the overall row stored beside its breakdowns. In hn4x-zwk7 the 2022 adult-obesity question alone fills 1,540 rows across six `stratificationcategory1` values (Total, Sex, Age (years), Education, Income, Race/Ethnicity), 55 of them Total rows, one per location. Run the grouped count that cdc_query_dataset's `select` describes on each categorical column first, then filter to one question, one value type, and the overall stratum. Summing or averaging a value across strata counts the same people more than once, and a percentage never sums. Locations mix too: those 55 rows are the 50 states, DC, Guam, Puerto Rico, the Virgin Islands, and a "US" row labelled "National". Drop the ones the question leaves out before ranking states.
 
-**A Socrata row without a value is not a zero.** SODA leaves a null field out of the row instead of sending it, so a suppressed or unreported value arrives as a row with no such key. In that same question 156 of the 440 Race/Ethnicity rows carry no `data_value`, and their `data_value_footnote` reads "Data not available because sample size is insufficient or data not reported." Compare `count(<value column>)` with `count(*)` before averaging or ranking, and read the footnote column where the table has one.
+**Check for missing values before ranking.** SODA omits null fields. A missing value can mean suppression or missing data. Keep it separate from zero. In that same question 156 of the 440 Race/Ethnicity rows carry no `data_value`, and their `data_value_footnote` reads "Data not available because sample size is insufficient or data not reported." Compare `count(<value column>)` with `count(*)` before averaging or ranking, and read the footnote column where the table has one. For a descending ranking, Socrata puts nulls first. Start at offset 0 with `data_value DESC NULL LAST, :id` on raw rows. Keep the grouped columns as tie-breakers on grouped results. Report how many values were missing even when they sort off the first page.
+
+**Check the latest period against live rows.** A cached list can miss a year even when `valuesComplete` is true. For a numeric year, use `max(year)` in `cdc_query_dataset` with the same filters as the comparison. For an unfiltered `calendar_date`, `cdc_get_dataset_schema` with `include_values: true` gives live bounds when available. A dataset-wide maximum alone cannot establish coverage for a particular location or stratum.
 
 ## Workflows
 
