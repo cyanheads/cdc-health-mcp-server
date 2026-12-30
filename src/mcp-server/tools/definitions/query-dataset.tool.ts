@@ -21,6 +21,7 @@ import {
   markdownCodeSpan,
 } from '@/utils/markdown.js';
 import { nonBlank } from '@/utils/text.js';
+import { inspectQuery } from './soql-guidance.js';
 
 /**
  * Most rows one call returns. `limit` sizes the SODA `$limit`, so it is a workload cap: a larger
@@ -59,100 +60,13 @@ function renderEffectiveQuery(query: string): string {
   return `**effectiveQuery:** ${markdownCodeSpan(query)}`;
 }
 
-/**
- * Split a SoQL list clause — a `group`, an `order`, a select list — at its top-level commas,
- * never at one inside parentheses or a quoted literal or identifier. One pass over the clause.
- */
-function splitTopLevel(clause: string): string[] {
-  const parts: string[] = [];
-  let depth = 0;
-  let quote: string | undefined;
-  let start = 0;
-  for (let i = 0; i < clause.length; i++) {
-    const char = clause[i];
-    if (quote) {
-      if (char === quote) quote = undefined;
-    } else if (char === "'" || char === '`') {
-      quote = char;
-    } else if (char === '(') {
-      depth++;
-    } else if (char === ')') {
-      depth = Math.max(depth - 1, 0);
-    } else if (char === ',' && depth === 0) {
-      parts.push(clause.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(clause.slice(start));
-  return parts.map((part) => part.trim()).filter((part) => part.length > 0);
-}
-
-/** Trailing ORDER BY words that set direction or null placement, not what is sorted on. */
-const SORT_MODIFIERS = new Set(['asc', 'desc', 'null', 'nulls', 'first', 'last']);
-
-/** The expression an ORDER BY term sorts on, case- and spacing-normalized for comparison. */
-function sortKey(term: string): string {
-  const tokens = term.toLowerCase().split(/\s+/).filter(Boolean);
-  while (tokens.length > 1 && SORT_MODIFIERS.has(tokens.at(-1) ?? '')) tokens.pop();
-  return tokens.join(' ');
-}
-
-/**
- * The columns of a `distinct` select, each as the names an order can reach it by — its alias
- * first, when it has one, then its expression. `undefined` for any other select.
- */
-function distinctColumns(select: string | undefined): string[][] | undefined {
-  const list = select?.trimStart();
-  if (!list || !/^distinct\s/i.test(list)) return;
-  return splitTopLevel(list.slice('distinct'.length)).map((item) => {
-    const tokens = item.split(/\s+/);
-    const alias = tokens.length >= 3 && tokens.at(-2)?.toLowerCase() === 'as' ? tokens.at(-1) : '';
-    return alias ? [alias, tokens.slice(0, -2).join(' ')] : [item];
-  });
-}
-
-const TIE_BREAK_REASON = {
-  raw: '":id" is the row identifier every dataset carries',
-  grouped: 'The grouped columns identify each row of a grouped result',
-  distinct: 'The selected columns identify each row of a distinct select',
-} as const;
-
-/**
- * How to page on past this page with an order that makes the walk gap-free — the caller's own
- * order, kept as written, with the tie-breaker the query's shape admits appended. That is the
- * grouped columns of a grouped query and the selected columns of a distinct select, since
- * Socrata rejects `:id` once rows are grouped and answers it with HTTP 500 on a distinct
- * select; on raw rows it is `:id`. A tie-breaker the order already carries is not repeated.
- *
- * When the order already carries it, the walk continues at `nextOffset` under the same order.
- * When the tie-breaker has to be added, the walk restarts at offset 0: this page was read
- * under an order that leaves ties in no fixed sequence, so it need not be a prefix of the
- * tie-broken order, and continuing at `nextOffset` under that order skips and repeats rows.
- * Advice only: the request's own `order` is never rewritten, and `nextOffset` stays the next
- * offset under it.
- */
-function resumeAdvice(
-  nextOffset: number,
-  clauses: { group?: string | undefined; order?: string | undefined; select?: string | undefined },
-): string {
-  const distinct = clauses.group ? undefined : distinctColumns(clauses.select);
-  const [shape, keys]: [keyof typeof TIE_BREAK_REASON, string[][]] = clauses.group
-    ? ['grouped', splitTopLevel(clauses.group).map((column) => [column])]
-    : distinct
-      ? ['distinct', distinct]
-      : ['raw', [[':id']]];
-
-  const order = clauses.order?.trim();
-  const present = new Set(order ? splitTopLevel(order).map(sortKey) : []);
-  const additions = keys
-    .filter((names) => !names.some((name) => present.has(sortKey(name))))
-    .map(([name]) => name);
-
-  if (order && additions.length === 0) {
-    return `Call again with offset=${nextOffset} and the same order="${order}" to continue.`;
-  }
-  const suggested = [order, ...additions].filter(Boolean).join(', ');
-  return `To page on without skipping or repeating rows, call again from offset=0 with order="${suggested}" and continue by offset from there. ${TIE_BREAK_REASON[shape]}, and this page was read without that tie-breaker, so the rows returned so far need not be the ones that order puts first.`;
+/** Missing and numeric-zero values alone are ambiguous over filtered input. */
+function absentOrZero(value: unknown) {
+  return (
+    value == null ||
+    value === 0 ||
+    (typeof value === 'string' && /^[+-]?0+(?:\.0+)?(?:e[+-]?\d+)?$/i.test(value))
+  );
 }
 
 const NO_MATCH_NOTICE =
@@ -305,7 +219,7 @@ export const queryDataset = tool('cdc_query_dataset', {
       .string()
       .optional()
       .describe(
-        'SoQL ORDER BY clause. Field name with optional ASC/DESC: "total_deaths DESC". Set one from the first page whenever paging with offset, and keep it for the whole walk: SODA does not order results implicitly, so consecutive offsets without a deterministic order, or under a changed one, can skip or repeat rows. End it with a tie-breaker unique to each row: on ungrouped rows, the system field `:id`, present on every dataset (order="year DESC, :id"); on a grouped query, the grouped columns (order="total DESC, state"); on a distinct select, the selected columns. Socrata rejects `:id` once rows are grouped.',
+        'SoQL ORDER BY clause. Field name with optional ASC/DESC: "total_deaths DESC". DESC puts nulls first. Use DESC NULL LAST to rank populated values first. Set one from the first page whenever paging with offset, and keep it for the whole walk: SODA does not order results implicitly, so consecutive offsets without a deterministic order, or under a changed one, can skip or repeat rows. End it with a tie-breaker unique to each row: on ungrouped rows, the system field `:id`, present on every dataset (order="year DESC, :id"); on a grouped query, the grouped columns (order="total DESC, state"); on a distinct select, the selected columns. Socrata rejects `:id` once rows are grouped.',
       ),
     limit: z
       .number()
@@ -368,7 +282,7 @@ export const queryDataset = tool('cdc_query_dataset', {
       .string()
       .optional()
       .describe(
-        'Guidance when no rows matched, when offset ran past the end of the result set, when every matched row came back with no fields, or when further rows remain — how to check the filters, lower offset, pick columns the rows populate, or page on without gaps.',
+        'Guidance on no matches, uncertain aggregate input counts, omitted fields, descending null placement, offsets past the end and paging without gaps.',
       ),
   },
 
@@ -427,6 +341,8 @@ export const queryDataset = tool('cdc_query_dataset', {
 
     const { rows, hasMore } = result;
     const nextOffset = input.offset + rows.length;
+    const query = inspectQuery(clauses);
+    const fieldless = rows.length > 0 && rows.every((row) => Object.keys(row).length === 0);
 
     /**
      * `enrich.notice` is last-wins, and `enrich.truncated()` writes `notice` too. The
@@ -441,8 +357,7 @@ export const queryDataset = tool('cdc_query_dataset', {
       /**
        * The data endpoint reports no total, so an offset paged past the end of a real result
        * set and a filter that matched nothing arrive identically. The same query at offset 0
-       * tells them apart for one row's cost, spent only on this branch — an empty page at
-       * offset 0 and every non-empty page issue no extra request. The probe annotates an
+       * tells them apart for one row's cost, spent only on this branch. The probe annotates an
        * answer that is already correct, so its failure names both causes rather than failing
        * the call — unless the caller cancelled it, which is the call ending, not the probe failing.
        */
@@ -460,7 +375,7 @@ export const queryDataset = tool('cdc_query_dataset', {
 
       if (matchedAtStart === true) {
         guidance.push(
-          `Offset ${input.offset} is past the end of the result set. The same query returns rows from offset 0, so it matched — the result set holds ${input.offset} row${input.offset === 1 ? '' : 's'} or fewer. Lower offset to page within it.`,
+          `Offset ${input.offset} is past the end of the result set. The same query returns rows from offset 0, and the result set holds ${input.offset} row${input.offset === 1 ? '' : 's'} or fewer. Lower offset to page within it.`,
         );
       } else if (matchedAtStart === false) {
         guidance.push(noMatchNotice(clauses.where));
@@ -469,7 +384,7 @@ export const queryDataset = tool('cdc_query_dataset', {
           `No rows came back at offset ${input.offset}. Either the offset is past the end of the result set or the query matches nothing — the check at offset 0 that separates the two could not be completed. Call again with offset=0: rows there mean the offset ran past the end; none means the filters need checking against the schema and the stored values.`,
         );
       }
-    } else if (rows.every((row) => Object.keys(row).length === 0)) {
+    } else if (fieldless) {
       /**
        * Socrata answers a chart or map ID with HTTP 200 and a body of empty objects, which is
        * a paginated success as far as the row shape goes. The shape cannot decide it either
@@ -506,9 +421,43 @@ export const queryDataset = tool('cdc_query_dataset', {
         metadata.columns.length === 1
           ? '1 column — check it'
           : `${metadata.columns.length.toLocaleString('en-US')} columns — check them`;
-      guidance.push(
-        `Every row came back with no fields: ${projection} is null on ${rows.length === 1 ? 'the 1 matched row' : `all ${rows.length.toLocaleString('en-US')} matched rows`}, and Socrata omits null keys from its JSON rather than sending them as nulls. The dataset itself has ${datasetColumns} with cdc_get_dataset_schema and select ones the matched rows populate, or widen the where clause.`,
-      );
+      if (query.aggregate || clauses.group) {
+        guidance.push(
+          `Every result row returned by ${projection} has no fields. Socrata omits null keys. The dataset itself has ${datasetColumns} with cdc_get_dataset_schema.`,
+        );
+      } else {
+        guidance.push(
+          `Every row came back with no fields: ${projection} is null on ${rows.length === 1 ? 'the 1 matched row' : `all ${rows.length.toLocaleString('en-US')} matched rows`}, and Socrata omits null keys from its JSON rather than sending them as nulls. The dataset itself has ${datasetColumns} with cdc_get_dataset_schema and select ones the matched rows populate, or widen the where clause.`,
+        );
+      }
+    }
+
+    let emptyInput = false;
+    if (
+      query.aggregate &&
+      !clauses.group &&
+      (clauses.where || clauses.search) &&
+      input.offset === 0 &&
+      rows.length === 1 &&
+      rows[0] &&
+      !hasMore
+    ) {
+      const row = rows[0];
+      let count = query.inputCount(row);
+      if (count === undefined && Object.values(row).every(absentOrZero)) {
+        try {
+          count = await service.countRows(clauses, ctx.signal);
+        } catch (err) {
+          if (ctx.signal.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+          if (!(err instanceof McpError)) throw err;
+        }
+        if (count === undefined)
+          guidance.push(
+            'Socrata could not verify how many input rows matched. Check with count(*) under the same filters.',
+          );
+      }
+      emptyInput = count === 0;
+      if (emptyInput) guidance.push(noMatchNotice(clauses.where));
     }
 
     if (rows.length > 0 && hasMore) {
@@ -518,13 +467,14 @@ export const queryDataset = tool('cdc_query_dataset', {
           : `the requested limit of ${input.limit} was reached`;
       const resume =
         nextOffset <= MAX_OFFSET
-          ? resumeAdvice(nextOffset, clauses)
+          ? query.resume(nextOffset)
           : `Resuming would need offset=${nextOffset}, past the ${MAX_OFFSET_TEXT} ceiling this tool accepts — narrow the query with a where clause instead of paging further.`;
       ctx.enrich.truncated({ shown: rows.length, cap: limit });
       guidance.push(`More rows exist beyond this response — ${cause}. ${resume}`);
       if (nextOffset <= MAX_OFFSET) ctx.enrich({ nextOffset });
     }
 
+    if (rows.length && !emptyInput) guidance.push(...query.missing(rows, fieldless));
     if (guidance.length > 0) ctx.enrich.notice(guidance.join(' '));
 
     ctx.log.info('Query executed', {
@@ -556,7 +506,7 @@ export const queryDataset = tool('cdc_query_dataset', {
 
     if (columns.length === 0) {
       /**
-       * Rows matched but the projection is null on every one of them, so there is no column
+       * A fieldless result need not imply that any input rows matched. There is no column
        * to head a table with. Rendered as one anyway it is a header of nothing over rows of
        * nothing — the same meaningless table to a client that reads only this surface. The
        * notice carrying the next move is already its own block in `content[]`.
@@ -564,7 +514,7 @@ export const queryDataset = tool('cdc_query_dataset', {
       return [
         {
           type: 'text',
-          text: `**${result.rowCount} rows matched, and every one came back with no fields.** The selected columns are null on all of them, so there is nothing to tabulate.`,
+          text: `**${result.rowCount} row${result.rowCount === 1 ? '' : 's'} returned with no fields.**`,
         },
       ];
     }

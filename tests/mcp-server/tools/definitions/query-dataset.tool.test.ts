@@ -638,7 +638,15 @@ describe('cdc_query_dataset', () => {
   describe('continuation order advice', () => {
     /** The truncated-page notice for `input`, from a page of two rows at offset 3 with more behind it. */
     const adviceFor = async (input: Record<string, unknown>) => {
-      mockQuery.mockResolvedValue({ ...sampleResult, hasMore: true });
+      // Keep the projected fields populated to isolate the paging advice.
+      const rows = sampleResult.rows.map((row) => ({
+        ...row,
+        total: row.deaths,
+        n: '2',
+        cause_name: 'Cancer',
+        c: 'Cancer',
+      }));
+      mockQuery.mockResolvedValue({ ...sampleResult, rows, hasMore: true });
       const result = await runToolContract(queryDataset, {
         datasetId: 'bi63-dtpu',
         limit: 2,
