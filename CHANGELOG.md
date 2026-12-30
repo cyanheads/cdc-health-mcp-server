@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.14.0](changelog/0.14.x/0.14.0.md) — 2026-12-29 · ⚠️ Breaking
+
+Socrata schemas show live date ranges and warn when cached value lists may be stale.
+
 ## [0.13.0](changelog/0.13.x/0.13.0.md) — 2026-12-25 · ⚠️ Breaking
 
 Dynamic WONDER year spans (2018–2025 baseline), ICD-10 chapter rewrites, opt-in hidden rows, staged month_start dates, Socrata catalog time sorts, footnotes, cached text values, raised query limits, and opt-in usage reporting; removes the 1 MB dataframe reply cap.
