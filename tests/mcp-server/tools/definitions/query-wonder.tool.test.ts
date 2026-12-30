@@ -464,19 +464,19 @@ describe('cdc_query_wonder', () => {
       ['provisional', 'D176', INTERVAL_WIDTH],
     ] as const)('states %s’s rule in the notice and in content[]', async (database, id, rule) => {
       mockQuery.mockResolvedValue({ ...unreliableResult, database: id });
-      const ctx = createMockContext({ errors: queryWonder.errors });
-      const result = await queryWonder.handler(
-        queryWonder.input.parse({
-          database,
-          group_by: ['age_group'],
-          year_range: { from: 2019, to: 2019 },
-        }),
-        ctx,
-      );
-      expect(getEnrichment(ctx).notice).toContain(`(on ${id}, ${rule})`);
-      const text = (queryWonder.format!(result)[0] as { text: string }).text;
-      expect(text).toContain(`row 0, \`crude_rate\` — \`Unreliable\`: no rate shown`);
-      expect(text).toContain(`(on ${id}, ${rule})`);
+      const result = await runToolContract(queryWonder, {
+        database,
+        group_by: ['age_group'],
+        year_range: { from: 2019, to: 2019 },
+      });
+      const criterion = `(on ${id}, ${rule})`;
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining(criterion),
+      });
+      const text = contentText(result);
+      expect(text).toContain('| 15-24 years | 10 | 42687510 | Unreliable |');
+      expect(text).toContain('Unreliable (1 cell): no rate shown');
+      expect(text.split(criterion)).toHaveLength(2);
     });
 
     it('never calls an Unreliable rate published on any surface that names the token', () => {
@@ -1705,23 +1705,36 @@ describe('cdc_query_wonder', () => {
       const text = (blocks[0] as { type: 'text'; text: string }).text;
       expect(text).toContain('| 2020 | Female | Suppressed | 100 |  |  |');
       expect(text).toContain('1 cell(s) withheld by CDC for confidentiality');
-      // The itemized block is for cells CDC flagged rather than suppressed; a withheld cell
-      // must not also be listed there, which would contradict the suppression line.
       expect(text).not.toContain('Cells CDC returned as a status token');
     });
 
-    it('renders an unreliable cell as its token and itemizes it below the table', () => {
+    it('leaves the explanation of an unreliable cell to the notice', () => {
       const blocks = queryWonder.format!(unreliableResult);
       const text = (blocks[0] as { type: 'text'; text: string }).text;
       expect(text).toContain('| 15-24 years | 10 | 42687510 | Unreliable |');
-      expect(text).toContain(
-        '**Cells CDC returned as a status token in place of a number (null in the data, not suppressed for confidentiality):**',
-      );
-      expect(text).toContain(
-        "- row 0, `crude_rate` — `Unreliable`: no rate shown — CDC flags the rate as statistically unstable and puts the token in its place (on D76, when it is computed from 20 or fewer deaths), while the row's deaths and population stand",
-      );
+      expect(text).not.toContain('Cells CDC returned as a status token');
+      expect(text).not.toContain('- row ');
+      expect(text).not.toContain('no rate shown');
       expect(text).not.toContain('withheld by CDC for confidentiality');
     });
+
+    it.each([unreliableResult.rows, []].map((rows) => ({ rows })))(
+      'renders unmatched cell notes separately (row count $rows.length)',
+      ({ rows }) => {
+        const unmatched = [
+          { row: 0, column: 'other_rate', token: '*Pending*' },
+          { row: 4, column: 'deaths', token: 'Suppressed' },
+        ];
+        const blocks = queryWonder.format!({
+          ...unreliableResult,
+          rows,
+          rowCount: rows.length,
+          cellNotes: [...(rows.length ? unreliableResult.cellNotes : []), ...unmatched],
+        });
+        const text = readBack(renderMarkdown(contentText({ content: blocks })));
+        expect(text).toContain(JSON.stringify(unmatched));
+      },
+    );
 
     it('renders each rate’s interval bounds as the columns right after it', () => {
       const blocks = queryWonder.format!({
@@ -1965,19 +1978,20 @@ describe('cdc_query_wonder', () => {
       ).toEqual([]);
     });
 
-    it('renders a dimension label and a status token as the literal text CDC sent', () => {
+    it('renders a dimension label and a status token as the literal text CDC sent', async () => {
       const label = '<b>*2025*</b> [prov](https://e.com) _x_';
       const token = '`Not *Ready*`';
-      const html = rendered({
+      mockQuery.mockResolvedValue({
         ...sampleResult,
         rows: [{ year: label, deaths: 1, population: 2, crude_rate: null }],
         rowCount: 1,
         cellNotes: [{ row: 0, column: 'crude_rate', token }],
       });
 
+      const result = await runToolContract(queryWonder, {});
+      const html = renderMarkdown(contentText(result));
       expect(renderedCells(html).map(readBack)).toEqual([label, '1', '2', token]);
-      const item = html.match(/<li>([\s\S]*?)<\/li>/)?.[1] ?? '';
-      expect(readBack(item)).toBe(`row 0, crude_rate — ${token}`);
+      expect(readBack(html)).toContain(`${token} (1 cell)`);
       expect(
         strayElements(html, [
           'p',
@@ -1991,6 +2005,7 @@ describe('cdc_query_wonder', () => {
           'ul',
           'li',
           'code',
+          'blockquote',
         ]),
       ).toEqual([]);
     });

@@ -14,6 +14,7 @@ import { queryWonder } from '@/mcp-server/tools/definitions/query-wonder.tool.js
 import type { WonderCellNote } from '@/services/wonder/types.js';
 import { getWonderService, initWonderService } from '@/services/wonder/wonder-service.js';
 import { contentText as text } from '../../../helpers/contract-text.js';
+import { readBack, renderedCells, renderMarkdown } from '../../../helpers/markdown-render.js';
 
 /** Most rows one call returns, written out so the tests pin the number rather than echo it. */
 const ROW_CEILING = 10_000;
@@ -80,6 +81,69 @@ describe('cdc_query_wonder — paging and the row ceiling', () => {
   });
 
   describe('a table under the ceiling', () => {
+    it('keeps tokens, blanks and interval bounds distinct on a mixed middle page', async () => {
+      const body = table([
+        '<r><c l="2017"/><c v="Suppressed"/><c v="500"/><c v="Suppressed"/><c v="Suppressed"/></r>',
+        '<r><c l="2018"/><c v="12"/><c v="1000"/><c v="Unreliable"><l v="(0.2 - 0.6)"/></c><c v=""/></r>',
+        '<r><c l="2019"/><c v="Suppressed"/><c v="Not Applicable"/><c v="Not Applicable"/><c v="*Pending*"/></r>',
+        '<r><c l="2020"/><c v="50"/><c v="1000"/><c v="5"/><c v="5"/></r>',
+      ]);
+      const result = await call({ group_by: ['year'], offset: 1, limit: 2 }, body);
+      const sc = structured(result);
+      expect(sc.nextOffset).toBe(3);
+      expect(sc.suppressedCount).toBe(1);
+      expect(sc.cellNotes).toEqual([
+        { row: 0, column: 'crude_rate', token: 'Unreliable' },
+        { row: 1, column: 'deaths', token: 'Suppressed' },
+        { row: 1, column: 'population', token: 'Not Applicable' },
+        { row: 1, column: 'crude_rate', token: 'Not Applicable' },
+        { row: 1, column: 'age_adjusted_rate', token: '*Pending*' },
+      ]);
+      for (const { row, column } of sc.cellNotes) expect(sc.rows[row]?.[column]).toBeNull();
+      expect(sc.rows[0]).toMatchObject({
+        crude_rate_lower: 0.2,
+        crude_rate_upper: 0.6,
+        age_adjusted_rate: null,
+      });
+      const html = renderMarkdown(text(result));
+      const cells = renderedCells(html).map(readBack);
+      expect(cells.slice(0, 9)).toEqual([
+        '2018',
+        '12',
+        '1000',
+        'Unreliable',
+        '0.2',
+        '0.6',
+        '',
+        '',
+        '',
+      ]);
+      expect(cells.slice(9)).toEqual([
+        '2019',
+        'Suppressed',
+        'Not Applicable',
+        'Not Applicable',
+        '',
+        '',
+        '*Pending*',
+        '',
+        '',
+      ]);
+      for (const phrase of [
+        '1 cell(s) were withheld',
+        'Unreliable (1 cell)',
+        'Not Applicable (2 cells)',
+        '*Pending* (1 cell)',
+      ]) {
+        expect(sc.notice).toContain(phrase);
+        expect(readBack(html)).toContain(phrase);
+      }
+      expect(sc.notice).not.toContain('not suppressed for confidentiality');
+      expect(sc.notice).toContain('*Pending* (1 cell): meaning unknown');
+      expect(html).not.toContain('<em>Pending</em>');
+      expect(text(result)).not.toContain('- row ');
+    });
+
     it('returns all 2,014 rows of the four-dimension table when limit is omitted', async () => {
       const result = await call({});
       const sc = structured(result);
@@ -93,11 +157,17 @@ describe('cdc_query_wonder — paging and the row ceiling', () => {
       expect(sc.nextOffset).toBeUndefined();
       expect(sc.notice ?? '').not.toMatch(/Showing rows|offset=/);
 
-      // content[] carries the same table: one line per row, one itemized line per flagged cell.
+      // Each flagged cell carries the token, with one explanation for the whole page.
       const lines = text(result).split('\n');
       expect(lines.filter((l) => /^\| (19|20)\d\d \|/.test(l))).toHaveLength(TABLE_ROWS);
       expect(sc.cellNotes).toHaveLength(156);
-      expect(lines.filter((l) => /^- row \d+, `/.test(l))).toHaveLength(156);
+      const cells = lines.filter((l) => l.startsWith('|')).flatMap((line) => line.split('|'));
+      expect(cells.filter((cell) => cell.trim() === 'Not Applicable')).toHaveLength(156);
+      expect(lines.filter((l) => /^- row \d+, `/.test(l))).toHaveLength(0);
+      expect(
+        text(result).match(/not computable — the population denominator is unavailable/g),
+      ).toHaveLength(1);
+      expect(text(result)).toContain('Not Applicable (156 cells)');
     });
 
     it('pages limit: 100 a hundred rows at a time and ends with the last 14', async () => {
@@ -208,6 +278,8 @@ describe('cdc_query_wonder — paging and the row ceiling', () => {
       expect(sc.truncated).toBeUndefined();
       expect(sc.nextOffset).toBeUndefined();
       expect(sc.notice).toContain('past the end');
+      expect(sc.cellNotes).toEqual([]);
+      expect(text(result)).not.toContain('CDC returned a status token');
     });
 
     it('reads an empty table as "no rows matched"', async () => {
@@ -243,6 +315,7 @@ describe('cdc_query_wonder — paging and the row ceiling', () => {
         ROW_CEILING,
       );
       expect(rendered).toContain('offset=10000');
+      expect(rendered).not.toContain('CDC returned a status token');
     });
 
     it.each([ROW_CEILING + 1, 1_000_000, Number.MAX_SAFE_INTEGER])(

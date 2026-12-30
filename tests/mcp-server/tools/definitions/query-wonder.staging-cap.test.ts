@@ -57,13 +57,23 @@ function byExpiry(a: TableInfo, b: TableInfo): number {
 describe('cdc_query_wonder — at most 200 staged tables per canvas', () => {
   let canvas: DataCanvas;
   let store: Context;
-  let seeded = 0;
+  let seeds: string[];
 
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(START);
     canvas = createStagingCanvas({ CANVAS_SWEEPER_INTERVAL_MS: '0' });
     store = shareTenantStore(canvas);
+    seeds = [];
+    await seed(2);
+    // Read the two oldest tables in reverse order so insertion order cannot stand in for expiry.
+    const [first, second] = seeds as [string, string];
+    advance(10_000);
+    await read(second);
+    advance(10_000);
+    await read(first);
+    advance(10_000);
+    await seed(CAP - 2);
   });
 
   afterEach(async () => {
@@ -75,21 +85,18 @@ describe('cdc_query_wonder — at most 200 staged tables per canvas', () => {
   /** The store's canvas, minted on first use as staging mints it. */
   const instance = () => canvas.acquireShared(store);
 
-  /** Register `n` tables directly under the staging TTL, a second apart; returns their names. */
-  async function seed(n: number): Promise<string[]> {
+  /** Register `n` tables directly under the staging TTL, a second apart. */
+  async function seed(n: number): Promise<void> {
     const target = await instance();
-    const names: string[] = [];
     for (let i = 0; i < n; i += 1) {
-      const name = `wonder_seed${String(seeded).padStart(6, '0')}`;
-      seeded += 1;
+      const name = `wonder_seed${String(seeds.length).padStart(6, '0')}`;
       await target.registerTable(name, [{ year: '1999', deaths: i }], {
         schema: SEED_SCHEMA,
         ttlMs: HOUR_MS,
       });
-      names.push(name);
+      seeds.push(name);
       advance(1_000);
     }
-    return names;
   }
 
   /** Stage one 101-row table through cdc_query_wonder, a second after the last; returns its name. */
@@ -113,7 +120,6 @@ describe('cdc_query_wonder — at most 200 staged tables per canvas', () => {
   }
 
   it('never holds more than 200 tables, however many are staged past them', async () => {
-    const seeds = await seed(CAP);
     const later = [await stage(), await stage()];
 
     // Each staging dropped the table that expired first: the earliest seeded here.
@@ -122,13 +128,7 @@ describe('cdc_query_wonder — at most 200 staged tables per canvas', () => {
   });
 
   it('drops the table that expires first — one read long ago before one read recently, whichever was staged first', async () => {
-    const [first, second] = (await seed(2)) as [string, string];
-    advance(10_000);
-    await read(second); // expires an hour from now
-    advance(10_000);
-    await read(first); // expires 10 seconds after it
-    advance(10_000);
-    await seed(CAP - 2);
+    const [first, second] = seeds as [string, string];
     const [soonest] = (await staged()).toSorted(byExpiry);
     expect(soonest?.name).toBe(second);
 
@@ -140,7 +140,7 @@ describe('cdc_query_wonder — at most 200 staged tables per canvas', () => {
   });
 
   it('fails cdc_dataframe_query on a dropped table with missing_table and its recovery hint', async () => {
-    const [dropped] = await seed(CAP);
+    const dropped = seeds[1];
     await stage();
 
     const result = await runToolContract(dataframeQuery, { sql: `SELECT * FROM ${dropped}` });
@@ -159,7 +159,6 @@ describe('cdc_query_wonder — at most 200 staged tables per canvas', () => {
     ['listing the staged tables', 'describe'],
     ['dropping the earliest-expiring table', 'drop'],
   ] as const)('fails staging_failed when %s fails at the cap', async (_label, method) => {
-    const seeds = await seed(CAP);
     vi.spyOn(CanvasInstance.prototype, method).mockRejectedValueOnce(
       new McpError(JsonRpcErrorCode.DatabaseError, 'IO Error: the engine could not be reached.'),
     );
@@ -180,7 +179,6 @@ describe('cdc_query_wonder — at most 200 staged tables per canvas', () => {
   });
 
   it('rejects as cancelled, dropping nothing, when the call is cancelled before the table stages', async () => {
-    const seeds = await seed(CAP);
     initWonderService();
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(BODY, { status: 200 }));
     const parsed = await getWonderService().query({

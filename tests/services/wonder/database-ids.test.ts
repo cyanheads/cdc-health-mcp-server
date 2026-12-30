@@ -16,6 +16,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { USER_AGENT } from '@/services/user-agent.js';
 import {
   resetObservedFinalVintage,
   WONDER_DATABASE_SPECS,
@@ -105,18 +106,25 @@ describe('WONDER database IDs', () => {
   });
 
   describe.skipIf(!process.env.WONDER_LIVE_TESTS)('against the live controller', () => {
+    /** A GET returns WONDER's message page with HTTP 500 for both valid and unallocated IDs. */
+    async function controllerMessage(id: string) {
+      const response = await fetch(`https://wonder.cdc.gov/controller/datarequest/${id}`, {
+        headers: { 'User-Agent': USER_AGENT },
+        signal: AbortSignal.timeout(5_000),
+      });
+      const body = await response.text();
+      expect(body).toContain('Access WONDER data by completing and submitting a request page.');
+      return body;
+    }
+
     it.each(WONDER_DATABASES)('resolves %s to the request page it was mapped from', async (db) => {
       const { id } = WONDER_DATABASE_SPECS[db];
-      const body = await fetch(`https://wonder.cdc.gov/controller/datarequest/${id}`).then((r) =>
-        r.text(),
-      );
+      const body = await controllerMessage(id);
       expect(body).toContain(REQUEST_PAGE[id]);
     });
 
     it('gets no request page back for an ID WONDER has not allocated', async () => {
-      const body = await fetch(
-        `https://wonder.cdc.gov/controller/datarequest/${UNALLOCATED_ID}`,
-      ).then((r) => r.text());
+      const body = await controllerMessage(UNALLOCATED_ID);
       expect(body).not.toMatch(/To access data for the requested resource/);
     });
   });

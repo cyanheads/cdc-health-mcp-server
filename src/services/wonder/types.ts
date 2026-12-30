@@ -381,14 +381,6 @@ export function wonderDatabaseSpec(database?: WonderDatabase | undefined): Wonde
 }
 
 /**
- * The specification of the database a result names by its WONDER code (`WonderResult.database`,
- * e.g. "D158") — for a reader holding only the result. Undefined for a code no spec carries.
- */
-export function wonderDatabaseSpecById(id: string): WonderDatabaseSpec | undefined {
-  return Object.values(WONDER_DATABASE_SPECS).find((spec) => spec.id === id);
-}
-
-/**
  * Dimensions results can be grouped by, mapped to per-database variable codes in the XML
  * builder. Results are always national — location grouping is not offered (CDC API policy).
  * Five of them partition deaths by underlying cause (see `WONDER_CAUSE_GROUPINGS`), and WONDER

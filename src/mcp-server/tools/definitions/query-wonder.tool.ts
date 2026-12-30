@@ -43,11 +43,10 @@ import {
   type WonderResult,
   type WonderRow,
   wonderDatabaseSpec,
-  wonderDatabaseSpecById,
   wonderYearSpan,
 } from '@/services/wonder/types.js';
 import { getWonderService } from '@/services/wonder/wonder-service.js';
-import { escapeTableCell, markdownCodeSpan } from '@/utils/markdown.js';
+import { escapeTableCell, markdownBlockquote, markdownCodeSpan } from '@/utils/markdown.js';
 
 /**
  * An ICD-10 code or range, e.g. "I21", "X40-X49", "V01-Y89", plus the ICD-10-CM pregnancy
@@ -192,15 +191,20 @@ const count = (n: number) => n.toLocaleString('en-US');
 
 type CellTokens = ReadonlyMap<string, string>;
 
-/** Status tokens by row index, then by column — the lookup `format()` paints cells from. */
-function tokensByRow(cellNotes: readonly WonderCellNote[]): Map<number, Map<string, string>> {
+/** The output schema describes notes independently of rows. Preserve any that lack a table cell. */
+function indexCellNotes(rows: readonly WonderRow[], cellNotes: readonly WonderCellNote[]) {
   const byRow = new Map<number, Map<string, string>>();
+  const unmatched: WonderCellNote[] = [];
   for (const note of cellNotes) {
+    if (!rows[0] || !rows[note.row] || !Object.hasOwn(rows[0], note.column)) {
+      unmatched.push(note);
+      continue;
+    }
     const cells = byRow.get(note.row) ?? new Map<string, string>();
     cells.set(note.column, note.token);
     byRow.set(note.row, cells);
   }
-  return byRow;
+  return { byRow, unmatched };
 }
 
 /**
@@ -244,28 +248,14 @@ function unreliableRules(): string {
  * its own count and wording, so it is not listed here. An Unreliable rate is not shown at all —
  * the token stands where it would be — and the rule CDC judged it by depends on the database.
  */
-function tokenMeaning(token: string, database: WonderDatabaseSpec | undefined): string | undefined {
+function tokenMeaning(token: string, database: WonderDatabaseSpec): string | undefined {
   switch (token.toLowerCase()) {
     case 'unreliable':
-      return `no rate shown — CDC flags the rate as statistically unstable and puts the token in its place${database ? ` (on ${database.id}, when ${database.unreliableCriterion})` : ''}, while the row's deaths and population stand`;
+      return `no rate shown — CDC flags the rate as statistically unstable and puts the token in its place (on ${database.id}, when ${database.unreliableCriterion}), while the row's deaths and population stand`;
     case 'not applicable':
       return 'not computable — the population denominator is unavailable';
   }
   return;
-}
-
-/** `: <meaning>` suffix for a token CDC documents; empty for one it does not. */
-function gloss(token: string, database: WonderDatabaseSpec | undefined): string {
-  const meaning = tokenMeaning(token, database);
-  return meaning ? `: ${meaning}` : '';
-}
-
-/**
- * Render one cell note as ``row 3, `crude_rate` — `Unreliable`: <meaning>``. The token is
- * CDC's own text, so its span is sized to hold any backtick in it.
- */
-function describeCellNote(note: WonderCellNote, database: WonderDatabaseSpec | undefined): string {
-  return `row ${note.row}, \`${note.column}\` — ${markdownCodeSpan(note.token)}${gloss(note.token, database)}`;
 }
 
 /** A UTC calendar day as the notices print it — `October 17, 2026`. */
@@ -379,15 +369,25 @@ function provisionalLagNotices({
  * Tally the status tokens other than "Suppressed" (which has its own count field) by token
  * text, in first-seen order, as `Unreliable (2 cells): <meaning>` phrases.
  */
-function tallyOtherTokens(cellNotes: WonderCellNote[], database: WonderDatabaseSpec): string[] {
+function statusNotice(
+  cellNotes: WonderCellNote[],
+  database: WonderDatabaseSpec,
+): string | undefined {
   const counts = new Map<string, number>();
   for (const note of cellNotes) {
     if (isSuppressedToken(note.token)) continue;
     counts.set(note.token, (counts.get(note.token) ?? 0) + 1);
   }
-  return [...counts].map(
-    ([token, n]) => `${token} (${n} cell${n === 1 ? '' : 's'})${gloss(token, database)}`,
-  );
+  if (!counts.size) return;
+  const phrases: string[] = [];
+  let allKnown = true;
+  for (const [token, n] of counts) {
+    const meaning = tokenMeaning(token, database);
+    if (!meaning) allKnown = false;
+    phrases.push(`${token} (${n} cell${n === 1 ? '' : 's'}): ${meaning ?? 'meaning unknown'}`);
+  }
+  const reason = allKnown ? ' for the reason given, not suppressed for confidentiality' : '';
+  return `CDC returned a status token instead of a number for some cells — ${phrases.join('; ')}. Those cells are null${reason}; cellNotes gives the row index and column of each.`;
 }
 
 export const queryWonder = tool('cdc_query_wonder', {
@@ -497,7 +497,7 @@ export const queryWonder = tool('cdc_query_wonder', {
     rows: z
       .array(z.record(z.string(), z.union([z.string(), z.number(), z.null()])))
       .describe(
-        `One page of the table CDC sent, in its order. Each row carries the group-by dimensions, then cause_code or cause_level when group_by adds one, then deaths, population, crude_rate, and age_adjusted_rate (per 100,000) when age standardization is possible — it is omitted when age_group is a grouping dimension or age_groups selects a single group, and it is the rate to compare across groups, since crude_rate moves with each group's age mix. Each rate is followed by its 95% confidence interval: crude_rate_lower and crude_rate_upper, then age_adjusted_rate_lower and age_adjusted_rate_upper when the row has age_adjusted_rate. The bounds are CDC's own published figures, never computed here, and are null wherever CDC sent no interval (a "Not Applicable" rate, for one); an "Unreliable" rate reads null but keeps the interval CDC published with it. Dimension values are CDC's own labels with only surrounding whitespace removed, so the same year keys identically across databases; nothing inside a label is changed, and on the provisional database a year reads "2025 (provisional)" or "2026 (provisional and partial)" rather than a bare year. A measure cell CDC returned as a status token instead of a number is null here; cellNotes names the cell and the token. totalCount says how many rows the whole table holds, and stagedTable, when present, holds all of them for SQL.`,
+        `One page of the table CDC sent, in its order. Each row carries the group-by dimensions, then cause_code or cause_level when group_by adds one, then deaths, population, crude_rate, and age_adjusted_rate (per 100,000) when age standardization is possible — it is omitted when age_group is a grouping dimension or age_groups selects a single group, and it is the rate to compare across groups, since crude_rate moves with each group's age mix. Each rate is followed by its 95% confidence interval: crude_rate_lower and crude_rate_upper, then age_adjusted_rate_lower and age_adjusted_rate_upper when the row has age_adjusted_rate. The bounds are CDC's own published figures, never computed here, and are null wherever CDC sent no interval (a "Not Applicable" rate, for one); an "Unreliable" rate reads null but keeps the interval CDC published with it. Dimension labels retain CDC's wording with surrounding whitespace trimmed. In the provisional database, years can carry a suffix such as "2026 (provisional and partial)". CDC drops the suffix when it finalizes a year. A measure cell CDC returned as a status token instead of a number is null here; cellNotes names the cell and the token. totalCount says how many rows the whole table holds, and stagedTable, when present, holds all of them for SQL.`,
       ),
     rowCount: z.number().describe('Number of rows returned in this response.'),
     database: z
@@ -588,6 +588,10 @@ export const queryWonder = tool('cdc_query_wonder', {
       .describe(
         'Guidance on reading this response: where the page sits in the table and how to reach the rest, what CDC withheld or flagged and what that means for the counts, how the rows relate, and what the selected database means for the figures.',
       ),
+  },
+
+  enrichmentTrailer: {
+    notice: { render: markdownBlockquote },
   },
 
   async handler(input, ctx) {
@@ -900,12 +904,8 @@ export const queryWonder = tool('cdc_query_wonder', {
         'show_hidden_rows: true has no effect when grouping by leading_causes — WONDER never returns zero-death or suppressed rows for the 15 Leading Causes grouping.',
       );
     }
-    const otherTokens = tallyOtherTokens(cellNotes, spec);
-    if (otherTokens.length > 0) {
-      notices.push(
-        `CDC returned a status token instead of a number for some cells — ${otherTokens.join('; ')}. Those cells are null for the reason given, not suppressed for confidentiality; cellNotes gives the row index and column of each.`,
-      );
-    }
+    const status = statusNotice(cellNotes, spec);
+    if (status) notices.push(status);
     // CDC's 113-cause list shows each aggregate cause beside the causes inside it, so its rows
     // are not additive the way every other grouping's are.
     if (input.group_by.includes('cause_113') && total > 0) {
@@ -984,13 +984,13 @@ export const queryWonder = tool('cdc_query_wonder', {
       );
     }
     const firstRow = result.rows[0];
+    const { byRow, unmatched } = indexCellNotes(result.rows, result.cellNotes);
 
     if (firstRow) {
       const columns = Object.keys(firstRow);
-      const tokens = tokensByRow(result.cellNotes);
       lines.push('', ...renderTableHeader(columns));
       result.rows.forEach((row, index) => {
-        lines.push(renderTableRow(row, columns, tokens.get(index)));
+        lines.push(renderTableRow(row, columns, byRow.get(index)));
       });
 
       if (result.suppressedCount > 0) {
@@ -999,15 +999,13 @@ export const queryWonder = tool('cdc_query_wonder', {
           `_${result.suppressedCount} cell(s) withheld by CDC for confidentiality — shown as \`Suppressed\`, null in the data._`,
         );
       }
-      const flagged = result.cellNotes.filter((n) => !isSuppressedToken(n.token));
-      if (flagged.length > 0) {
-        const database = wonderDatabaseSpecById(result.database);
-        lines.push(
-          '',
-          '**Cells CDC returned as a status token in place of a number (null in the data, not suppressed for confidentiality):**',
-          ...flagged.map((n) => `- ${describeCellNote(n, database)}`),
-        );
-      }
+    }
+
+    if (unmatched.length) {
+      lines.push(
+        '',
+        `**Cell notes outside the table:** ${markdownCodeSpan(JSON.stringify(unmatched))}`,
+      );
     }
 
     /**
