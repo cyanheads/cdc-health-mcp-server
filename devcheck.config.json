@@ -2,6 +2,7 @@
   "depcheck": {
     "ignores": [
       "@types/*",
+      "@opentelemetry/api",
       "pino-pretty",
       "typescript",
       "tsc-alias",
@@ -13,7 +14,7 @@
     "ignorePatterns": []
   },
   "outdated": {
-    "allowlist": []
+    "allowlist": ["@opentelemetry/api"]
   },
   "packaging": {
     "pluginManifests": true
