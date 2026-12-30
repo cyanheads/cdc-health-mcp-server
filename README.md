@@ -84,7 +84,7 @@ Ships in `skills/` for plugin installs, the npm package, the Docker image, and t
 - The dataset `description` is capped at 4,000 characters by default (`descriptionTruncated` and `descriptionLength` are set when cut); `full_description: true` returns the whole text
 - Columns carry the SoQL identifier `fieldName`, `dataType`, an optional `description`, and the publisher's display label as `name` when present and nonblank. `rowCountSource` says whether `rowCount` is live or cached
 - Pass `include_values: true` for up to 20 cached `values` on `text` and `number` columns, most frequent first. Numbers stay strings. `valuesComplete` means the cached list had fewer than 20 entries. A notice names columns whose cached row count differs from the live count or cannot be compared. Even equal counts can hide edits. Use `GROUP BY` in `cdc_query_dataset` for current values
-- The same option returns live `min` and `max` timestamps on the page’s `calendar_date` columns when available. A failed live read leaves the bounds out and the notice explains why
+- The same option returns live `min` and `max` timestamps on the page’s `calendar_date` columns when available. If the scan fails, the notice flags the unavailable bounds and `rowCountSource` identifies any cached count
 - Where the publisher recorded them, `temporalCoverage`, `updateFrequency`, `geographicCoverage`, `citation`, `footnotes`, `license`, and `attribution` come back as the publisher's own text, and a filter carries `parentId`, the dataset it is a view of
 - A chart or map fails with `not_queryable`, naming the dataset it is built on; a file fails the same way, naming its file name and size where CDC records them and the `downloadUrl` to fetch it from
 
