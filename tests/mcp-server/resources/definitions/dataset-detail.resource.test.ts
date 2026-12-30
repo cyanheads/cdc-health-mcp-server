@@ -288,6 +288,16 @@ describe('cdc://datasets/{datasetId}', () => {
                     ],
                   },
                 },
+                {
+                  fieldName: 'year',
+                  dataTypeName: 'number',
+                  cachedContents: { top: [{ item: '2023' }] },
+                },
+                {
+                  fieldName: 'day',
+                  dataTypeName: 'calendar_date',
+                  cachedContents: { largest: '2023-12-31' },
+                },
               ],
               metadata: {
                 custom_fields: {
@@ -305,6 +315,10 @@ describe('cdc://datasets/{datasetId}', () => {
       expect(result.footnotes).toBe('*Data Quality footnote.');
       expect(result.columns[0]).not.toHaveProperty('values');
       expect(result.columns[0]).not.toHaveProperty('valuesComplete');
+      expect(result.columns[1]).toEqual({ fieldName: 'year', dataType: 'number' });
+      expect(result.columns[2]).toEqual({ fieldName: 'day', dataType: 'calendar_date' });
+      const count = fetchSpy.mock.calls.find(([url]) => String(url).includes('/resource/'));
+      expect(new URL(String(count?.[0])).searchParams.get('$select')).toBe('count(*)');
     });
   });
 

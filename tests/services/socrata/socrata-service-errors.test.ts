@@ -800,7 +800,7 @@ describe('SocrataService — error handling', () => {
       expect(err.data?.reason).toBeUndefined();
     });
 
-    it('carries the Retry-After header and the request URL', async () => {
+    it('carries Retry-After in whole seconds and the request URL', async () => {
       vi.spyOn(globalThis, 'fetch').mockImplementation(
         async () =>
           new Response('Service unavailable', {
@@ -813,7 +813,7 @@ describe('SocrataService — error handling', () => {
 
       expect(err.data).toMatchObject({
         reason: 'upstream_error',
-        retryAfter: '120',
+        retryAfter: 120,
         url: 'https://data.cdc.gov/resource/ab12-cd34.json?%24limit=101&%24offset=0',
       });
     });

@@ -21,6 +21,7 @@ import { httpErrorFromResponse } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { USER_AGENT } from '@/services/user-agent.js';
 import { nonBlank, toPlainText, truncatePlainText } from '@/utils/text.js';
+import { parseRowCount } from './row-count.js';
 import {
   type AccessPoint,
   type CatalogAssetType,
@@ -47,7 +48,7 @@ const MIN_REQUEST_INTERVAL_MS = 250;
 const TAG_VOCABULARY_LIMIT = 10_000;
 
 /**
- * Deadline on the live row count, which annotates a metadata response that has usually
+ * Deadline on a count-only request, which annotates a response that has usually
  * already arrived. Shorter than `REQUEST_TIMEOUT_MS` because the answer it decorates is
  * complete without it, and a stalled count would otherwise hold that answer for the full
  * request deadline. Measured live, the request returns in well under a second.
@@ -145,7 +146,6 @@ const MetadataDocumentBody = z.object({
       dataTypeName: z.string(),
       name: z.unknown().optional(),
       description: z.string().nullish(),
-      // Read through `Number()` and kept only when finite: the cached figure is an annotation.
       // `top` stays `unknown` so GeoJSON objects (`point`) and booleans (`checkbox`) never fail parsing.
       cachedContents: z
         .object({
@@ -208,22 +208,41 @@ function customField(customFields: unknown, section: string, field: string): str
 }
 
 /**
- * Extract cached distinct values for a `text` column from `cachedContents.top`.
+ * Extract cached distinct values for text and number columns from `cachedContents.top`.
  * Preserves exact stored strings (including `""` and surrounding whitespace) in Socrata's
- * descending-frequency order. Returns `undefined` for non-text columns or an absent/empty list.
+ * descending-frequency order. The cap applies before filtering malformed entries.
  */
-function cachedTextValues(
-  dataTypeName: string,
-  rawTop: unknown,
-): { values: string[]; valuesComplete: boolean } | undefined {
-  if (dataTypeName !== 'text' || !Array.isArray(rawTop) || rawTop.length === 0) return;
+function cachedValues({
+  dataTypeName,
+  cachedContents,
+}: z.infer<typeof MetadataDocumentBody>['columns'][number]) {
+  const rawTop = cachedContents?.top;
+  if ((dataTypeName !== 'text' && dataTypeName !== 'number') || !Array.isArray(rawTop)) return;
   const values: string[] = [];
   for (const entry of rawTop) {
     const item = ownValue(entry, 'item');
     if (typeof item === 'string') values.push(item);
   }
   if (values.length === 0) return;
-  return { values, valuesComplete: rawTop.length < CACHED_TOP_CAP };
+  const cachedCount = parseRowCount(cachedContents?.count);
+  return {
+    values,
+    valuesComplete: rawTop.length < CACHED_TOP_CAP,
+    ...(cachedCount !== undefined && { cachedCount }),
+  };
+}
+
+const Timestamp = z.iso.datetime({ local: true, offset: true });
+
+interface MetadataOptions {
+  columnLimit?: number;
+  columnOffset?: number;
+  includeValues?: boolean;
+  liveRowCount?: boolean;
+}
+
+function inWindow(index: number, { columnOffset = 0, columnLimit }: MetadataOptions): boolean {
+  return index >= columnOffset && (columnLimit === undefined || index - columnOffset < columnLimit);
 }
 
 /**
@@ -649,34 +668,41 @@ export class SocrataService {
   /**
    * Fetch full metadata and column schema for a dataset.
    *
-   * A live `count(*)` runs alongside the metadata read rather than after it, and replaces
-   * the cached row count when it succeeds. It is strictly an annotation: it is issued in
-   * parallel, its failure is absorbed, and the metadata response is returned either way with
-   * `rowCountSource` naming which figure is in hand. The caller's own cancellation is not a
-   * count failure: a count it cuts short rethrows the abort instead of answering without it.
+   * The live count runs alongside the document read unless the caller wants values. Then
+   * the requested columns determine which date aggregates accompany the count. A failed
+   * aggregate leaves the cached total in place. Caller cancellation always propagates.
    *
    * @param domain - Allowlisted CDC Socrata host. Omit to use the configured default host.
    * @param options - `liveRowCount: false` returns the cached figure and issues one request,
    *   for callers that want the column list and will discard the row total anyway.
-   *   `includeValues: true` extracts cached top values on `text` columns from the same document.
+   *   `includeValues: true` annotates columns in the selected window, leaving the full list
+   *   available for pagination.
    */
   async getMetadata(
     datasetId: string,
     signal?: AbortSignal,
     domain?: SocrataDomain,
-    options?: { includeValues?: boolean; liveRowCount?: boolean },
+    options: MetadataOptions = {},
   ): Promise<DatasetMetadata> {
-    const wantsLiveCount = options?.liveRowCount ?? true;
-    const wantsValues = options?.includeValues ?? false;
+    signal?.throwIfAborted();
+    const document = this.fetchMetadataDocument(datasetId, signal, domain, options);
+    if (options.liveRowCount === false) return document;
+    const dates = options.includeValues
+      ? (await document).columns.filter(
+          (column, index) => column.dataType === 'calendar_date' && inWindow(index, options),
+        )
+      : [];
     const [documentResult, countResult] = await Promise.allSettled([
-      this.fetchMetadataDocument(datasetId, signal, domain, wantsValues),
-      wantsLiveCount
-        ? this.countRows(datasetId, signal, domain)
-        : Promise.resolve<number | undefined>(undefined),
+      document,
+      dates.length
+        ? this.countWithDates(datasetId, domain, dates, signal)
+        : this.countRows({ datasetId, domain }, signal),
     ]);
 
+    signal?.throwIfAborted();
     if (documentResult.status === 'rejected') throw documentResult.reason as Error;
-    if (countResult.status === 'rejected' && signal?.aborted) throw countResult.reason as Error;
+    if (countResult.status === 'rejected' && !(countResult.reason instanceof McpError))
+      throw countResult.reason;
 
     const metadata = documentResult.value;
     const liveCount = countResult.status === 'fulfilled' ? countResult.value : undefined;
@@ -689,16 +715,15 @@ export class SocrataService {
     datasetId: string,
     signal: AbortSignal | undefined,
     domain: SocrataDomain | undefined,
-    includeValues: boolean,
+    options: MetadataOptions,
   ): Promise<DatasetMetadata> {
     const url = `${this.baseUrlFor(domain)}/api/views/${datasetId}.json`;
     const data = await this.fetchJson(url, MetadataDocumentBody, signal);
 
-    const columns: DatasetColumn[] = data.columns.map((col) => {
+    const columns: DatasetColumn[] = data.columns.map((col, index) => {
       const name = publisherText(col.name);
-      const cached = includeValues
-        ? cachedTextValues(col.dataTypeName, col.cachedContents?.top)
-        : undefined;
+      const cached =
+        options.includeValues && inWindow(index, options) ? cachedValues(col) : undefined;
       return {
         fieldName: col.fieldName,
         ...(name ? { name } : {}),
@@ -708,8 +733,7 @@ export class SocrataService {
       };
     });
 
-    const rawCount = data.columns[0]?.cachedContents?.count;
-    const rowCount = rawCount != null ? Number(rawCount) : Number.NaN;
+    const rowCount = parseRowCount(data.columns[0]?.cachedContents?.count);
     const { rowsUpdatedAt } = data;
     const updatedAt =
       typeof rowsUpdatedAt === 'number' ? new Date(rowsUpdatedAt * 1000).toISOString() : undefined;
@@ -738,7 +762,7 @@ export class SocrataService {
       ...(description ? { description } : {}),
       ...(file ? { file } : {}),
       ...(data.modifyingViewUid ? { parentId: data.modifyingViewUid } : {}),
-      ...(Number.isFinite(rowCount) ? { rowCount, rowCountSource: 'cached' as const } : {}),
+      ...(rowCount !== undefined ? { rowCount, rowCountSource: 'cached' as const } : {}),
       ...(updatedAt ? { updatedAt } : {}),
       ...(temporalCoverage ? { temporalCoverage } : {}),
       ...(updateFrequency ? { updateFrequency } : {}),
@@ -750,29 +774,60 @@ export class SocrataService {
     };
   }
 
+  /** Every projection is an aggregate so the count stays dataset-wide, even on all-null dates. */
+  private async countWithDates(
+    datasetId: string,
+    domain: SocrataDomain | undefined,
+    dates: DatasetColumn[],
+    signal?: AbortSignal,
+  ) {
+    const select = ['count(*) as n'];
+    for (const [i, column] of dates.entries()) {
+      const field = `\`${column.fieldName.replaceAll('`', '``')}\``;
+      select.push(`min(${field}) as lo${i}`, `max(${field}) as hi${i}`);
+    }
+    const params = new URLSearchParams({ $select: select.join(',') });
+    const url = `${this.baseUrlFor(domain)}/resource/${datasetId}.json?${params}`;
+    // Date extrema can require full scans, so allow the ordinary data request deadline.
+    const rows = await this.fetchJson(url, RowsBody, signal);
+    const row = rows[0];
+    if (!row || rows.length !== 1) return;
+    for (const [i, column] of dates.entries()) {
+      const min = Timestamp.safeParse(row[`lo${i}`]);
+      const max = Timestamp.safeParse(row[`hi${i}`]);
+      if (min.success) column.min = min.data;
+      if (max.success) column.max = max.data;
+    }
+    return parseRowCount(row.n);
+  }
+
   /**
-   * The dataset's current row total, as `count(*)` alone.
+   * Current total after optional filters. Operational failures propagate to the caller.
    *
-   * Nothing else may ride in the `$select`: naming a real column changes what Socrata groups
-   * over, so `$select=state,count(*)&$group=state` answers with a count per state rather than
-   * the dataset total. The alias Socrata puts on the result has varied across SODA versions,
-   * so the first value of the first row is read rather than a fixed key.
+   * The bare count alias has varied across SODA versions, so read the sole value
+   * of one row. Multiple rows or fields cannot establish an ungrouped count.
    *
    * The request runs under `ROW_COUNT_TIMEOUT_MS` rather than the full request deadline.
    */
-  private async countRows(
-    datasetId: string,
-    signal: AbortSignal | undefined,
-    domain: SocrataDomain | undefined,
+  async countRows(
+    {
+      datasetId,
+      domain,
+      search,
+      where,
+    }: Pick<QueryOptions, 'datasetId' | 'domain' | 'where' | 'search'>,
+    signal?: AbortSignal,
   ): Promise<number | undefined> {
-    const url = `${this.baseUrlFor(domain)}/resource/${datasetId}.json?${new URLSearchParams({
-      $select: 'count(*)',
-    })}`;
-
-    const rows = await this.fetchJson(url, RowsBody, signal, { timeoutMs: ROW_COUNT_TIMEOUT_MS });
-    const [value] = Object.values(rows[0] ?? {});
-    const count = Number(value);
-    return Number.isInteger(count) && count >= 0 ? count : undefined;
+    const params = new URLSearchParams({ $select: 'count(*)' });
+    if (search && nonBlank(search)) params.set('$q', search);
+    if (where && nonBlank(where)) params.set('$where', where);
+    const url = `${this.baseUrlFor(domain)}/resource/${datasetId}.json?${params}`;
+    const rows = await this.fetchJson(url, RowsBody, signal, {
+      timeoutMs: ROW_COUNT_TIMEOUT_MS,
+      hasCallerText: params.size > 1,
+    });
+    const values = Object.values(rows[0] ?? {});
+    return rows.length === 1 && values.length === 1 ? parseRowCount(values[0]) : undefined;
   }
 
   /**

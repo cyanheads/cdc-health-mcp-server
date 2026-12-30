@@ -1065,7 +1065,20 @@ describe('cdc_discover_datasets', () => {
       expect(contentText(result)).toContain('**Applied Filters:** none');
     });
 
-    it.each(['Dataset', 'datasets', 'bogus'])(
+    it.each(['Dataset', ' DATASET '])(
+      'sends and echoes the canonical spelling of %j',
+      async (value) => {
+        mockDiscover.mockResolvedValue(sampleServiceResult);
+        const result = await runToolContract(discoverDatasets, { asset_types: [value] });
+        expect(sent()).toEqual(['dataset']);
+        expect(result.structuredContent).toMatchObject({
+          appliedFilters: { assetTypes: ['dataset'] },
+        });
+        expect(contentText(result)).toContain('**Asset types (any of):** dataset');
+      },
+    );
+
+    it.each(['datasets', 'bogus'])(
       'rejects %j before any request, since the catalog answers an unknown type with an empty page',
       async (value) => {
         const args = { asset_types: [value] } as unknown as Record<string, unknown>;

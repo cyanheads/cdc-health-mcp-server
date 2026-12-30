@@ -280,11 +280,7 @@ describe('cdc_get_dataset_schema — edge cases', () => {
       ).toBe(500);
     });
 
-    it('returns every column of the widest schema at column_limit 501, with no truncation', async () => {
-      /**
-       * column_limit only slices a schema already fetched whole, so a value past the widest
-       * schema in the catalog (322 columns) costs nothing upstream and is no longer rejected.
-       */
+    it('returns every column of a wide schema at column_limit 501, with no truncation', async () => {
       mockGetMetadata.mockResolvedValue({
         name: 'Weekly Hospital Respiratory Data',
         columns: Array.from({ length: 322 }, (_, i) => ({ fieldName: `c${i}`, dataType: 'text' })),

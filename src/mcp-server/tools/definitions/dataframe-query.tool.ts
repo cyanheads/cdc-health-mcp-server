@@ -10,7 +10,7 @@ import {
   type QueryResult,
   SQL_GATE_REASONS,
 } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { markdown } from '@cyanheads/mcp-ts-core/utils';
 import { liveCanvas } from '@/services/canvas-accessor.js';
 import { MAX_STAGED_TABLES } from '@/services/wonder/staged-table.js';
@@ -22,19 +22,6 @@ const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 2_500;
 
 const count = (n: number) => n.toLocaleString('en-US');
-
-/**
- * Suffix repeated column names (`name`, `name:1`, `name:2`) to match DuckDB's
- * `getRowObjectsJson()` row keys on both non-empty and empty results.
- */
-function deduplicateColumns(columns: readonly string[]): string[] {
-  const seen = new Map<string, number>();
-  return columns.map((name) => {
-    const n = seen.get(name) ?? 0;
-    seen.set(name, n + 1);
-    return n === 0 ? name : `${name}:${n}`;
-  });
-}
 
 /**
  * A value a GFM table cell carries losslessly: a number, a boolean, null (an empty cell), or a
@@ -75,7 +62,7 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
     {
       reason: 'reserved_column_name',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The SELECT returns a column named __proto__, which a reply row cannot hold as a key.',
+      when: 'A column is named __proto__ or collides with a suffixed row key.',
       recovery:
         'Rename the column with AS to any other name, such as AS proto, and retry the SELECT.',
     },
@@ -121,9 +108,17 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
       reason: DUCKDB_ERROR_REASONS.sqlExecutionError,
       code: JsonRpcErrorCode.ValidationError,
       thrownBy: 'service',
-      when: 'The SELECT parsed and bound, but a value or function argument caused it to fail during execution.',
+      when: 'A value or function argument failed during execution.',
       recovery:
         'Correct the expression or filter the rows the diagnostic names. Use TRY_CAST when a cast may fail.',
+    },
+    {
+      reason: DUCKDB_ERROR_REASONS.queryOutOfMemory,
+      code: JsonRpcErrorCode.DatabaseError,
+      thrownBy: 'service',
+      when: 'The SELECT exceeds the memory available on the canvas.',
+      recovery:
+        'Filter rows before aggregating, select fewer columns, or retry after other queries finish.',
     },
   ],
 
@@ -148,7 +143,7 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
     columns: z
       .array(z.string())
       .describe(
-        'Result column names, in SELECT order. A name the SELECT repeats comes back suffixed (deaths, deaths:1), so each keys its own value in rows.',
+        'Row keys in SELECT order. DuckDB adds suffixes to repeated names (deaths, deaths:1).',
       ),
     rows: z
       .array(z.record(z.string(), z.unknown()))
@@ -198,7 +193,6 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
     } catch (err) {
       if (err instanceof McpError && err.data?.reason === 'missing_table') {
         const tableName = typeof err.data?.tableName === 'string' ? err.data.tableName : undefined;
-        /** The canvas hint would outrank the declared recovery naming this server's tools. */
         throw ctx.fail(
           'missing_table',
           `${tableName ? `Table ${tableName}` : 'A table the SELECT names'} is not staged on this server.`,
@@ -206,10 +200,30 @@ export const dataframeQuery = tool('cdc_dataframe_query', {
           { cause: err },
         );
       }
+      if (err instanceof McpError && err.data?.reason === SQL_GATE_REASONS.invalidSql) {
+        // Keep the caller's line and caret in text-only clients without repeating overload lists.
+        const detail = err.data.binderMessage;
+        if (typeof detail === 'string') {
+          const pointer = detail.lastIndexOf('\n\nLINE ');
+          if (pointer !== -1 && !err.message.endsWith(detail.slice(pointer))) {
+            throw validationError(`${err.message}${detail.slice(pointer)}`, err.data, {
+              cause: err,
+            });
+          }
+        }
+      }
       throw err;
     }
 
-    const columns = deduplicateColumns(result.columns);
+    const { columns } = result;
+    // A generated suffix can collide with an explicit alias. Row objects have already lost a value.
+    if (new Set(columns).size !== columns.length) {
+      throw ctx.fail(
+        'reserved_column_name',
+        'Two result columns share a key after DuckDB adds suffixes to repeated column names.',
+        { recovery: { hint: 'Give each column a distinct name with AS and retry the SELECT.' } },
+      );
+    }
     /**
      * The engine builds each row by assigning its keys to a plain object, which drops a
      * `__proto__` key, and the reply's row schema drops one too, so such a column would be

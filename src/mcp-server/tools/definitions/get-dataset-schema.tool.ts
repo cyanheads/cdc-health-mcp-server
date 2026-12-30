@@ -30,17 +30,15 @@ import {
 } from '@/utils/text.js';
 
 /**
- * Columns returned per call when the caller names no window. Catalog schemas run from 3 to
- * 322 columns; at 100 every dataset in the ordinary range arrives whole, while the widest
- * outlier's column payload drops by roughly two thirds. Descriptions carry the field
- * semantics needed to write a correct query, so the count of columns returned is the knob —
+ * At 100 columns most datasets arrive whole, while wide schemas take several pages.
+ * Descriptions carry the field semantics needed to write a correct query, so the count of columns returned is the knob —
  * never their content. `column_limit` has no ceiling: it slices a schema already fetched
  * whole, so the full schema is the most any call can return.
  */
 const DEFAULT_COLUMN_LIMIT = 100;
 
 export const getDatasetSchema = tool('cdc_get_dataset_schema', {
-  description: `Get a CDC dataset's SoQL fields, display labels, types, descriptions, row count and last update. Filters identify their parent dataset. Publisher metadata includes coverage, update frequency, citation, footnotes, license and attribution when available. Pass include_values: true to include cached top values on text columns. A chart or map's error names its parent dataset. A file's error supplies its download URL and any recorded name and size. The first 100 columns are returned by default. Continue with column_offset. For a dataset description beyond ${DATASET_DESCRIPTION_CAP_TEXT} characters, pass full_description: true. Get dataset IDs from cdc_discover_datasets.`,
+  description: `Get a CDC dataset's SoQL fields, display labels, types, descriptions, row count and last update. Filters identify their parent dataset. Publisher metadata includes coverage, update frequency, citation, footnotes, license and attribution when available. Pass include_values: true for cached text and number values and live date ranges. A chart or map's error names its parent dataset. A file's error supplies its download URL and any recorded name and size. The first 100 columns are returned by default. Continue with column_offset. For a dataset description beyond ${DATASET_DESCRIPTION_CAP_TEXT} characters, pass full_description: true. Get dataset IDs from cdc_discover_datasets.`,
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -122,7 +120,7 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
       .boolean()
       .default(false)
       .describe(
-        "Include Socrata's cached top values (up to 20, most frequent first) on text columns (default false). Values come from Socrata's column cache, which can lag live rows; when valuesComplete is false or values are absent, run a GROUP BY query via cdc_query_dataset.",
+        'Include cached text and number values and live calendar_date bounds on this page (default false). Even matching row counts cannot establish freshness. For current values or absent lists, run a GROUP BY query via cdc_query_dataset.',
       ),
   }),
 
@@ -217,17 +215,27 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
             name: z.string().optional().describe('Display label supplied by the publisher.'),
             dataType: z.string().describe('Column data type (text, number, calendar_date, etc.).'),
             description: z.string().optional().describe('Column description when provided.'),
+            min: z
+              .string()
+              .optional()
+              .describe(
+                'Earliest live calendar_date timestamp, when available with include_values.',
+              ),
+            max: z
+              .string()
+              .optional()
+              .describe('Latest live calendar_date timestamp, when available with include_values.'),
             values: z
               .array(z.string())
               .optional()
               .describe(
-                "Distinct stored values from Socrata's column cache, most frequent first (up to 20). Present only on text columns when include_values is true and cached values exist; cache can lag live rows.",
+                'Cached text or number values as stored strings, most frequent first (up to 20). Present with include_values when available.',
               ),
             valuesComplete: z
               .boolean()
               .optional()
               .describe(
-                "True when Socrata's cache returned fewer than 20 values (not truncated at the 20-value cap; complete for the cached snapshot, though newer rows may add values). False at 20 values — query distinct values with GROUP BY in cdc_query_dataset. Present only with values.",
+                'Present only with values. True for a cached list shorter than 20 entries. False at the cap. The cache can lag live rows. Use GROUP BY in cdc_query_dataset for current values.',
               ),
           })
           .describe('A single column in the dataset schema.'),
@@ -262,7 +270,7 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
       .string()
       .optional()
       .describe(
-        'Guidance when the response is a subset of the schema — which columns it covers, how to reach the rest, or that column_offset ran past the end.',
+        'Column paging guidance, unavailable live reads and cached lists whose row counts differ from the live total or cannot be compared.',
       ),
   },
 
@@ -276,6 +284,10 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
     try {
       metadata = await service.getMetadata(input.datasetId, ctx.signal, input.domain, {
         includeValues: input.include_values,
+        ...(input.include_values && {
+          columnOffset: input.column_offset,
+          columnLimit: input.column_limit,
+        }),
       });
     } catch (err) {
       if (err instanceof McpError && typeof err.data?.reason === 'string') {
@@ -304,10 +316,34 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
     }
 
     const total = metadata.columns.length;
-    const columns = metadata.columns.slice(
+    const page = metadata.columns.slice(
       input.column_offset,
       input.column_offset + input.column_limit,
     );
+    const notices: string[] = [];
+    const differing: string[] = [];
+    const unknown: string[] = [];
+    const liveCount = metadata.rowCountSource === 'live' ? metadata.rowCount : undefined;
+    const columns = page.map(({ cachedCount, ...column }) => {
+      if (column.values) {
+        if (cachedCount === undefined || liveCount === undefined) unknown.push(column.fieldName);
+        else if (cachedCount !== liveCount) differing.push(column.fieldName);
+      }
+      return column;
+    });
+    if (input.include_values && liveCount === undefined) {
+      const dates = columns.filter((c) => c.dataType === 'calendar_date');
+      notices.push(
+        dates.length && dates.every((c) => !c.min && !c.max)
+          ? 'Live row count and date bounds were unavailable.'
+          : 'Live row count was unavailable.',
+      );
+    }
+    if (differing.length)
+      notices.push(`Cached and live row counts differ for ${differing.join(', ')}.`);
+    if (unknown.length) notices.push(`Cannot compare row counts for ${unknown.join(', ')}.`);
+    if (differing.length || unknown.length)
+      notices.push('For current values run a GROUP BY query via cdc_query_dataset.');
     const consumed = input.column_offset + columns.length;
 
     ctx.enrich.total(total);
@@ -323,9 +359,14 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
           : consumed < total
             ? `Showing columns ${input.column_offset + 1}–${consumed} of ${total}. Call again with column_offset=${consumed} for the next window, or raise column_limit to pull more per call.`
             : `Showing columns ${input.column_offset + 1}–${consumed} of ${total} — the end of the schema. The earlier columns are at lower column_offset values.`;
-      ctx.enrich.truncated({ shown: columns.length, cap: input.column_limit, guidance });
+      notices.unshift(guidance);
+      ctx.enrich.truncated({
+        shown: columns.length,
+        cap: input.column_limit,
+        guidance: notices.join(' '),
+      });
       if (consumed < total) ctx.enrich({ nextOffset: consumed });
-    }
+    } else if (notices.length) ctx.enrich.notice(notices.join(' '));
 
     ctx.log.info('Schema retrieved', {
       domain: input.domain,
@@ -366,7 +407,7 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
       result.rowCountSource === 'live'
         ? ' (live count)'
         : result.rowCountSource === 'cached'
-          ? " (cached count — a live count was unavailable, and Socrata's cache lags the dataset)"
+          ? " (cached count — a live count was unavailable, and Socrata's cache can lag the dataset)"
           : '';
     lines.push(`**Rows:** ${rows}${provenance} | **Updated:** ${result.updatedAt ?? '—'}`);
     if (result.parentId) {
@@ -389,7 +430,7 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
       lines.push('', '**Footnotes**', '', markdownBlockquote(result.footnotes));
     }
     const hasNames = result.columns.some((column) => column.name !== undefined);
-    const hasValues = result.columns.some((column) => column.values !== undefined);
+    const hasValues = result.columns.some((column) => column.values || column.min || column.max);
     const nameHeader = hasNames ? ' Display name |' : '';
     const valuesHeader = hasValues ? ' Values |' : '';
     lines.push(
@@ -404,9 +445,13 @@ export const getDatasetSchema = tool('cdc_get_dataset_schema', {
       const label = /[\r\n]/.test(name)
         ? markdownTableCodeSpan(JSON.stringify(name))
         : escapeTableCell(name);
-      const valuesCell = col.values
-        ? `${col.values.map(formatTableValueCodeSpan).join(', ')}${col.valuesComplete === false ? ', …' : ''}`
-        : '—';
+      const values = col.values?.map(formatTableValueCodeSpan) ?? [];
+      if (col.valuesComplete === false) values.push('…');
+      if (col.min && col.max)
+        values.push(`${escapeTableCell(col.min)} – ${escapeTableCell(col.max)}`);
+      else if (col.min) values.push(`min ${escapeTableCell(col.min)}`);
+      else if (col.max) values.push(`max ${escapeTableCell(col.max)}`);
+      const valuesCell = values.join(', ') || '—';
       lines.push(
         `| ${markdownTableCodeSpan(col.fieldName)} |${hasNames ? ` ${label} |` : ''} ${escapeTableCell(col.dataType)} | ${description} |${hasValues ? ` ${valuesCell} |` : ''}`,
       );

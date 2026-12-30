@@ -779,6 +779,8 @@ describe('cdc_get_dataset_schema', () => {
 
       expect(mockGetMetadata).toHaveBeenCalledWith('ijqb-a7ye', expect.anything(), 'data.cdc.gov', {
         includeValues: true,
+        columnOffset: 0,
+        columnLimit: 100,
       });
       const wire = getDatasetSchema.output.parse(result.structuredContent);
       expect(wire.columns[0]).toMatchObject({

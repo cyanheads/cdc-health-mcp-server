@@ -392,6 +392,12 @@
                 "description": {
                   "type": "string"
                 },
+                "min": {
+                  "type": "string"
+                },
+                "max": {
+                  "type": "string"
+                },
                 "values": {
                   "type": "array",
                   "items": {
@@ -1443,7 +1449,8 @@
                       "non_select_statement",
                       "plan_operator_not_allowed",
                       "sql_read_only",
-                      "sql_execution_error"
+                      "sql_execution_error",
+                      "query_out_of_memory"
                     ]
                   },
                   "recovery": {
@@ -1695,6 +1702,10 @@
         {
           "reason": "sql_execution_error",
           "code": -32007
+        },
+        {
+          "reason": "query_out_of_memory",
+          "code": -32010
         }
       ]
     }

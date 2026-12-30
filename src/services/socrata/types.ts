@@ -6,10 +6,9 @@
 
 /**
  * Deadline on one Socrata request, headers and body together, counted from when the request is
- * sent. The deepest tool calls chain two requests one after the other — a data query and then
- * its offset-0 probe or metadata check, a catalog search and then its vocabulary lookup — so
- * two deadlines and the spacing between them settle inside the 60-second default request
- * timeout of MCP SDK clients.
+ * sent. A data query can also need a metadata check and a shorter count request. The two
+ * full deadlines, five-second count deadline and request spacing fit inside MCP SDK
+ * clients' default 60-second timeout.
  */
 export const REQUEST_TIMEOUT_MS = 20_000;
 /** The request deadline as the error contracts that name it phrase it. */
@@ -105,14 +104,20 @@ export interface DatasetFile {
 
 /** Column schema from the Metadata API. */
 export interface DatasetColumn {
+  /** Internal comparison only. Removed before returning the column to callers. */
+  cachedCount?: number;
   dataType: string;
   description?: string;
   fieldName: string;
+  /** Latest live timestamp on a requested calendar_date column. */
+  max?: string;
+  /** Earliest live timestamp on a requested calendar_date column. */
+  min?: string;
   /** Publisher's display label for the field, when recorded. */
   name?: string;
   /**
    * Distinct stored values from Socrata's `cachedContents.top`, most frequent first (up to 20).
-   * Populated only on text columns when requested via `includeValues: true`.
+   * Populated only on text and number columns when requested via `includeValues: true`.
    */
   values?: string[];
   /**

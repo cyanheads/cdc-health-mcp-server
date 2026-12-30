@@ -468,6 +468,48 @@ describe('cdc_dataframe_query', () => {
       },
     );
 
+    it.each(['1 AS x, 2 AS x, 3 AS "x:1"', '1 AS "x:1", 2 AS x, 3 AS x'])(
+      'refuses colliding row keys for %s even on an empty page',
+      async (projection) => {
+        const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
+        for (const limit of [1, 0]) {
+          const result = await query(`SELECT ${projection} FROM ${name} LIMIT ${limit}`);
+          expect(result.isError).toBe(true);
+          const error = failure(result);
+          expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+          expect(error.data.reason).toBe('reserved_column_name');
+          expect(error.data.recovery).toEqual({ hint: expect.stringContaining('AS') });
+          expect(contentText(result)).toContain('AS');
+        }
+      },
+    );
+
+    it('preserves distinct explicit suffixes beside a repeated column', async () => {
+      const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
+      const sql = `SELECT 1 AS x, 2 AS x, 3 AS "x:2" FROM ${name}`;
+      const result = await query(`${sql} LIMIT 1`);
+      expect(structured(result).rows).toEqual([{ x: 1, 'x:1': 2, 'x:2': 3 }]);
+      expect(renderedCells(renderMarkdown(contentText(result))).map(readBack)).toEqual([
+        '1',
+        '2',
+        '3',
+      ]);
+      const empty = await query(`${sql} LIMIT 0`);
+      expect(structured(empty)).toMatchObject({ columns: ['x', 'x:1', 'x:2'], rows: [] });
+      expect(readBack(renderMarkdown(contentText(empty)))).toContain('Columns: x, x:1, x:2');
+    });
+
+    it('declares the canvas memory limit failure and tells callers how to narrow the query', () => {
+      expect(dataframeQuery.errors).toContainEqual(
+        expect.objectContaining({
+          reason: 'query_out_of_memory',
+          code: JsonRpcErrorCode.DatabaseError,
+          thrownBy: 'service',
+          recovery: expect.stringContaining('fewer columns'),
+        }),
+      );
+    });
+
     it('returns columns named like other Object.prototype members', async () => {
       const name = await stageWonderTable(CHAPTER_SUBCHAPTER, GROUPING);
 

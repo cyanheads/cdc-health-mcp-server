@@ -1236,7 +1236,7 @@ describe('SocrataService', () => {
         }
       });
 
-      it('extracts text-only values and valuesComplete when includeValues is true without extra requests', async () => {
+      it('extracts cached text and number values without extra requests', async () => {
         const spy = mockFetchRoutes([
           { match: '/api/views/', respond: () => jsonResponse(docWithTop) },
         ]);
@@ -1263,12 +1263,15 @@ describe('SocrataService', () => {
         ]);
         expect(byName.get('survey_type')?.values).toHaveLength(20);
         expect(byName.get('survey_type')?.valuesComplete).toBe(false);
+        expect(byName.get('year')).toMatchObject({
+          values: ['2020', '2021'],
+          valuesComplete: true,
+        });
 
         for (const omitted of [
           'unnamed_column',
           'empty_top',
           'no_cache',
-          'year',
           'in_stock',
           'geolocation',
         ]) {
